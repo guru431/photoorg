@@ -1,0 +1,82 @@
+{# Что уже сделано и что ждёт человека.
+
+   Очереди вынесены наверх намеренно: они единственное, что требует времени
+   человека, а всё остальное считает машина. #}
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<section class="dashboard-hero">
+  <div>
+    <p class="eyebrow">Ваш фотоархив</p>
+    <h2>Фотографии, люди и места — в понятном порядке</h2>
+    <p>Смотрите архив свободно, а когда есть время — продолжайте с готовой очереди решений.</p>
+  </div>
+  <a class="primary-action" href="{{ prefix }}/next">Продолжить разбор →</a>
+</section>
+
+<h2>Состояние индекса</h2>
+<div class="tiles">
+  {{ ui.tile("Проиндексировано", stats.indexed, "известно всего " ~ stats.known,
+             prefix ~ "/gallery") }}
+  {{ ui.tile("Миниатюры", stats.thumbnails, stats.thumbnails | share(stats.indexed)) }}
+  {{ ui.tile("Резкость", stats.quality,
+             "уточнено по лицам " ~ stats.quality_faces, prefix ~ "/blur") }}
+  {{ ui.tile("Лица", stats.faces, "в " ~ stats.faces_media ~ " кадрах",
+             prefix ~ "/faces/queue") }}
+  {{ ui.tile("Координаты", stats.gps, stats.gps | share(stats.indexed),
+             prefix ~ "/places") }}
+  {{ ui.tile("Места", stats.places, "привязано " ~ stats.placed,
+             prefix ~ "/places") }}
+  {{ ui.tile("Группы копий", stats.duplicate_groups,
+             "настоящих копий " ~ stats.duplicate_copies) }}
+  {{ ui.tile("Ошибки", stats.errors, "временных " ~ stats.errors_transient,
+             prefix ~ "/errors") }}
+</div>
+
+<h2>Ждёт решения человека</h2>
+<div class="tiles">
+  {{ ui.tile("Лица к подтверждению", stats.faces_batch,
+             "пакетное подтверждение сетками", root ~ "/people") }}
+  {{ ui.tile("Лица к просмотру", stats.faces_suggested,
+             "предположения, требующие взгляда", root ~ "/people") }}
+  {{ ui.tile("Съёмки без координат", stats.candidate_groups,
+             "кадров " ~ stats.candidates, prefix ~ "/geo/candidates") }}
+  {{ ui.tile("Ручных решений", stats.decisions, "всё записано в журнал",
+             prefix ~ "/history") }}
+</div>
+
+<h2>Происхождение координат</h2>
+<table>
+  <tr><th>Источник</th><th>Кадров</th><th>Что это</th></tr>
+  {% for key, title, meaning in [
+      ("gps_native", "родной GPS", "показания приёмника — факт"),
+      ("gps_legacy", "кампания 2018", "дописано по треку, не приёмник"),
+      ("gps_track", "подбор по треку", "подтверждённое предположение"),
+      ("gps_manual", "вручную", "поставлено человеком — факт")] %}
+  <tr><td>{{ title }}</td><td>{{ stats[key] }}</td>
+      <td class="muted">{{ meaning }}</td></tr>
+  {% endfor %}
+</table>
+
+{% if stats.track_sources %}
+<p class="muted">
+  Треков загружено: {{ stats.track_points }} точек из
+  {{ stats.track_sources }} источников.
+</p>
+{% endif %}
+
+{% if runs %}
+<h2>Последние прогоны</h2>
+<table>
+  <tr><th>#</th><th>Этап</th><th>Версия</th><th>Статус</th><th>Начат</th></tr>
+  {% for row in runs %}
+  <tr>
+    <td>{{ row.id }}</td><td>{{ row.stage }}</td>
+    <td class="muted">{{ row.version or "—" }}</td>
+    <td>{{ row.status }}</td>
+    <td class="muted">{{ (row.started_at or "")[:19] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

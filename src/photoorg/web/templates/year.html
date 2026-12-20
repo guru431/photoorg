@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>{{ year }}</h2>
+{% if months %}
+{% set top = months | map(attribute="files") | max %}
+{% for row in months %}
+{{ ui.bar(month_titles[row.month | int] if row.month else "без месяца",
+          row.files, top) }}
+{% endfor %}
+{% endif %}
+
+<h2>Дни</h2>
+{% if not days %}
+<p class="muted">Нет дней с датой.</p>
+{% endif %}
+{% for row in days %}
+<div class="row">
+  <span class="name"><a href="{{ prefix }}/day/{{ row.day or "" }}">{{
+    row.day or "" }}</a></span>
+  <span class="count">{{ row.files }}</span>
+</div>
+{% endfor %}
+{% endblock %}

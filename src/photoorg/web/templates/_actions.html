@@ -1,0 +1,82 @@
+{# Формы, меняющие файлы архива: удаление в корзину и запись в оригиналы.
+
+   Ни одна из них не выполняет действие сразу — каждая открывает подтверждение
+   или предпросмотр. Одного нажатия на удаление файла из архива не бывает. #}
+
+{% macro trash_hint() %}
+<p class="muted">Откроется подтверждение: файл уедет из архива в корзину на том
+  же томе. Для Syncthing и Resilio это выглядит как удаление и расходится по
+  узлам за минуты.</p>
+{% endmacro %}
+
+{# Отдельная форма удаления — для карточки одного кадра. #}
+{% macro trash_form(prefix, csrf, media_ids, reason="manual", origin="") %}
+<h2>Удаление</h2>
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {%- for value in media_ids %}
+  <input type="hidden" name="media" value="{{ value }}">
+  {%- endfor %}
+  {%- if origin %}
+  <input type="hidden" name="origin" value="{{ origin }}">
+  {%- endif %}
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <button>В корзину</button>
+</form>
+{{ trash_hint() }}
+{% endmacro %}
+
+{# Кнопка удаления внутри чужой формы с отметками кадров.
+
+   `formaction` вместо своей формы: вложенных форм в HTML не бывает, а отметки
+   кадров уже собраны соседней формой. Иначе пришлось бы дублировать список
+   выбранного скриптом — то есть заводить состояние там, где его нет. #}
+{% macro trash_submit(prefix, reason) %}
+<fieldset><legend>Удаление</legend>
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <button formaction="{{ prefix }}/trash/send" formmethod="post" formnovalidate>
+    В корзину</button>
+  {{ trash_hint() }}
+</fieldset>
+{% endmacro %}
+
+{# Запись в оригиналы для отмеченных кадров — тот же приём и по той же причине.
+
+   Ни одна из кнопок ничего не пишет: каждая открывает предпросмотр, где видно,
+   что стоит сейчас и что станет. #}
+{% macro exif_submit(prefix) %}
+<fieldset><legend>Метаданные выбранных кадров</legend>
+  <button formaction="{{ prefix }}/exif/plan" formmethod="post" formnovalidate
+          name="kind" value="tags">Редактор EXIF</button>
+  <button formaction="{{ prefix }}/exif/plan" formmethod="post" formnovalidate
+          name="kind" value="dates">Записать действующую дату в файлы</button>
+  <button formaction="{{ prefix }}/dates/from-mtime" formmethod="post"
+          formnovalidate>Дата файла как дата съёмки</button>
+  <p class="muted">Первые две открывают предпросмотр: запись в оригинал делается
+    с отдельной страницы и с отдельным согласием. Третья ничего не пишет в файлы
+    вовсе — она ставит обратимую коррекцию в базе, и только после неё дату можно
+    перенести в EXIF.</p>
+</fieldset>
+{% endmacro %}
+
+{# Запись метаданных для одного кадра — на его карточке. #}
+{% macro exif_forms(prefix, csrf, media_id) %}
+<h2>Запись в оригинал</h2>
+<form method="post" action="{{ prefix }}/exif/plan">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="media" value="{{ media_id }}">
+  <input type="hidden" name="origin" value="{{ prefix }}/media/{{ media_id }}">
+  <button name="kind" value="dates">Действующую дату — в EXIF</button>
+  <button name="kind" value="file-date">Дату файла — по дате съёмки</button>
+  <button name="kind" value="tags">Редактор тегов</button>
+</form>
+<form method="post" action="{{ prefix }}/dates/from-mtime">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="media" value="{{ media_id }}">
+  <input type="hidden" name="origin" value="{{ prefix }}/media/{{ media_id }}">
+  <button>Дату файла — в действующую дату (в базу)</button>
+</form>
+<p class="muted">Первая форма открывает предпросмотр и меняет файл только после
+  отдельного согласия; копия оригинала кладётся рядом с корзиной. Вторая ничего
+  в файле не трогает: это коррекция в базе, которую можно отменить.</p>
+{% endmacro %}

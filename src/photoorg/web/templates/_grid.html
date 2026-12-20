@@ -1,0 +1,107 @@
+{# Сетка миниатюр — общая для ленты, дня, события и всего, что показывает кадры.
+
+   Отметка лежит рядом со ссылкой, а не внутри неё: `<label>` вокруг `<a>`
+   заставил бы одно нажатие означать одновременно «открыть» и «выбрать». #}
+{% macro cell(item, prefix, show_score=false) %}
+<a class="cell" href="{{ prefix }}/media/{{ item.id }}">
+  {%- if item.cache_key %}
+  <img src="{{ prefix }}/thumb/{{ item.id }}" alt="" loading="lazy">
+  {%- else %}
+  <div class="empty">миниатюры ещё нет</div>
+  {%- endif %}
+  {%- if item.series_size %}<span class="badge">серия из {{ item.series_size }}</span>
+  {%- endif %}
+  {%- set name = item.rel_path.rsplit("\\", 1)[-1] %}
+  <span title="{{ name }}">{{ name }}</span>
+  {%- set taken = (item.taken_at or "")[:19] | replace("T", " ") %}
+  <span class="muted">
+    {%- if show_score and item.score is not none -%}
+    резкость {{ "%+.2f"|format(item.score) }} · {{ taken }}
+    {%- else -%}{{ taken }}{%- endif -%}
+  </span>
+</a>
+{% endmacro %}
+
+{% macro grid(items, prefix, empty="Ничего не найдено", show_score=false,
+              select=none) %}
+{% if not items %}
+<p class="muted">{{ empty }}</p>
+{% else %}
+<div class="grid">
+  {% for item in items %}
+  {% if select %}
+  <div class="pickable">
+    <input type="checkbox" name="{{ select }}" value="{{ item.id }}"
+           aria-label="выбрать кадр">
+    {{ cell(item, prefix, show_score) }}
+  </div>
+  {% else %}
+  {{ cell(item, prefix, show_score) }}
+  {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
+{% endmacro %}
+
+{# Переключатель порядка. «Самые размытые сверху» — сортировка этапа 4a. #}
+{% macro sort_switch(base, sort, choices) %}
+<p class="muted">Порядок:
+  {%- set joiner = "&" if "?" in base else "?" %}
+  {%- for value, label in choices %}
+  {% if value == sort %}<b>{{ label }}</b>{% else %}<a
+     href="{{ base }}{{ joiner }}sort={{ value }}">{{ label }}</a>{% endif %}
+  {%- if not loop.last %} · {% endif %}
+  {%- endfor %}
+</p>
+{% endmacro %}
+
+{# Строка таблицы «свойство — значение». Пустое значение строки не даёт: «ISO —»
+   и «Объектив —» на карточке телефона занимают половину экрана и не говорят
+   ничего. #}
+{% macro field(label, value) %}
+{%- if value is not none and value != "" %}
+<tr><th>{{ label }}</th><td>{{ value }}</td></tr>
+{%- endif %}
+{%- endmacro %}
+
+{# Плитка сводки: число крупно, под ним — что это и откуда. #}
+{% macro tile(title, value, hint="", href=none) %}
+<div class="tile"><div class="value">{{ value }}</div>
+  <div class="title">{% if href %}<a href="{{ href }}">{{ title }}</a>{% else %}{{
+    title }}{% endif %}</div>
+  <div class="muted">{{ hint }}</div>
+</div>
+{% endmacro %}
+
+{# Листалка по известному общему числу. Одна страница листалки не получает:
+   «1–40 из 12» — это шум, а не навигация.
+
+   `truncated` означает, что `total` — потолок счётчика, а не точное число
+   (`queries.gallery_count`). Без него листалка обрывала навигацию на потолке:
+   у последней страницы «вперёд» не показывалось, хотя за потолком кадры есть,
+   и «10 000 из 10 000» читалось как конец выборки (FINDINGS, 2026-08-15). #}
+{% macro pager(base, query, offset, limit, total, truncated=false, parameter="offset") %}
+{% if total > limit %}
+{%- set joiner = "&" if query else "" %}
+<p class="muted">{{ offset + 1 }}–{{ [offset + limit, total] | min }} из
+  {{- " более " ~ total if truncated else " " ~ total }}
+  &nbsp;
+  {%- if offset > 0 %}<a href="{{ base }}?{{ query }}{{ joiner }}{{ parameter }}={{
+    [0, offset - limit] | max }}">← назад</a>{% endif %}
+  {%- if offset > 0 and (offset + limit < total or truncated) %} · {% endif %}
+  {%- if offset + limit < total or truncated %}<a href="{{ base }}?{{ query }}{{
+    joiner }}{{ parameter }}={{ offset + limit }}">вперёд →</a>{% endif %}
+</p>
+{% endif %}
+{% endmacro %}
+
+{# Полоска-счётчик: имя, число и ширина полосы относительно наибольшего. #}
+{% macro bar(label, count, top, href=none) %}
+<div class="row">
+  <span class="name">{% if href %}<a href="{{ href }}">{{ label }}</a>{% else %}{{
+    label }}{% endif %}</span>
+  <span class="count">{{ count }}</span>
+  <span class="bar" style="width:{{ [1, (count / top * 100) | round | int] | max
+    if top else 0 }}%"></span>
+</div>
+{% endmacro %}

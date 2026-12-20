@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Группа копий {{ group.id }}</h2>
+
+<p class="muted">
+  {{ group.kind }} · {{ group.group_class }}
+  {%- if group.signature %} · подпись {{ group.signature[:16] }}{% endif %}
+  {%- if group.hardlinks_collapsed %} · жёсткие ссылки на один файл из группы
+  убраны: это одно физическое содержимое, а не копия к удалению{% endif %}
+</p>
+
+<p class="notice">
+  Пустой группу оставить нельзя: приложение отказывается унести последний живой
+  файл, потому что это уже не удаление копии, а потеря содержимого целиком.
+  Предпочтительная копия защищена отдельно и снимается только явной отметкой на
+  странице подтверждения.
+</p>
+
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="reason" value="duplicates">
+  <input type="hidden" name="origin" value="{{ prefix }}/dups/{{ group.id }}">
+  <table>
+    <tr><th></th><th>файл</th><th>размер</th><th>снят</th><th>состояние</th></tr>
+    {% for item in members %}
+    <tr>
+      <td>
+        {% if item.state == "indexed" %}
+        <input type="checkbox" name="media" value="{{ item.id }}"
+               aria-label="выбрать копию">
+        {% endif %}
+      </td>
+      <td>
+        <a href="{{ prefix }}/media/{{ item.id }}">{{ item.rel_path }}</a>
+        {%- if item.id == group.preferred_media_id %}
+        <span class="pill">предпочтительная{% if group.preferred_reason %}:
+          {{ group.preferred_reason }}{% endif %}</span>
+        {%- endif %}
+      </td>
+      <td>{{ item.size | bytes }}</td>
+      <td>{{ (item.taken_at or "")[:19] | replace("T", " ") }}</td>
+      <td class="muted">
+        {%- if item.state == "indexed" %}в архиве
+        {%- elif item.state == "deleted" %}в корзине
+        {%- else %}{{ item.state }}{% endif -%}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  <button>В корзину</button>
+  {# Сравнение — по тем же отметкам и той же формой: второй список выбранного
+     означал бы, что человек отмечает копии дважды и они расходятся. Метод
+     остаётся POST: при GET в строку запроса уходили все скрытые поля формы,
+     включая CSRF-токен сессии, и он оседал в истории браузера и в журнале
+     обращений прокси. Обработчик ничего не меняет и отвечает редиректом на
+     обычный GET со списком кадров. #}
+  <button formaction="{{ prefix }}/compare" formnovalidate>
+    Сравнить отмеченные</button>
+</form>
+<p class="muted">
+  «Сравнить» ничего не удаляет: открывается экран с общим зумом, таблицей
+  различий и объяснением, почему предложен именно тот кадр. Без отметок
+  сравниваются первые четыре копии группы:
+  <a href="{{ prefix }}/compare?group={{ group.id }}">сравнить группу</a>.
+</p>
+
+<p class="muted">
+  Откроется подтверждение: файл уедет из архива в корзину на том же томе. Для
+  Syncthing и Resilio это выглядит как удаление и расходится по репликам за
+  минуты, а хранения версий там не подтверждено.
+</p>
+{% endblock %}

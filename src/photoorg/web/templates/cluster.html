@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Кластер {{ cluster.label }} — {{ cluster.size }} лиц</h2>
+<p class="muted">
+  eps {{ cluster.eps }}, min_samples {{ cluster.min_samples }}, ядер
+  {{ cluster.core_size }}{% if cluster.split_from %}, отделён от кластера
+  <a href="{{ prefix }}/faces/cluster/{{ cluster.split_from }}">{{ cluster.split_from }}</a>{% endif %}.
+  {% if cluster.likely_name %}
+  Похоже на {{ cluster.likely_name }} ({{ cluster.likely_votes }} голосов уже
+  принятых решений и предложений) — это подсказка, а не решение.
+  {% endif %}
+</p>
+
+{% if cluster.people_inside > 1 %}
+<p class="notice">
+  Кластер смешанный: внутри {{ cluster.people_inside }} разных подтверждённых
+  человека. Соединить их мог третий кадр — запрет связи снимает прямое ребро, но
+  не транзитивное. Отметьте лица одного человека и отделите их кнопкой выше.
+</p>
+{% endif %}
+
+{% if not manifest %}
+<p class="notice">
+  Разметка отклоняется: проверочная выборка не зафиксирована
+  (<code>photoorg faces validation freeze</code>). Кнопки ниже вернут отказ —
+  это не поломка, а защита единственного необратимого свойства проекта:
+  возможности узнать, насколько распознавание точно.
+</p>
+{% endif %}
+
+{# Кнопки стоят до сетки, а не после неё. В кластере на четыре тысячи лиц конец
+   сетки — это несколько экранов прокрутки, и «просмотрел — решил» превращалось в
+   «просмотрел, прокрутил, вспомнил, что решал». Отметки лежат ниже кнопок, но
+   отправляются той же формой: порядок в разметке на состав отправки не влияет. #}
+<form method="post" action="{{ prefix }}/faces/cluster/{{ cluster.id }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+
+  <h2>Что это за люди</h2>
+  <div>
+    <select name="person">
+      <option value="">— выберите человека —</option>
+      {% for item in people %}
+      <option value="{{ item.id }}">{{ item.name }} ({{ item.confirmed }})</option>
+      {% endfor %}
+    </select>
+    <button type="submit" name="action" value="person">Это он</button>
+  </div>
+  <div>
+    <input type="text" name="name" placeholder="имя нового человека">
+    <button type="submit" name="action" value="new">Завести из этого кластера</button>
+  </div>
+  <div>
+    <button type="submit" name="action" value="none">Никого из справочника</button>
+    <span class="muted">
+      Отмеченные лица станут дистракторами: без них ложное принятие чужого имени
+      не измеряется вообще.
+    </span>
+  </div>
+  <div>
+    <button type="submit" name="action" value="split">Отделить отмеченные</button>
+    <span class="muted">
+      Если в кластере смешались двое: отмеченные уходят в отдельный кластер.
+      Решений о людях это не создаёт и не отменяет.
+    </span>
+  </div>
+
+  <p class="muted">
+    Отмечены лица, по которым решения ещё нет. Уже решённые оставлены без
+    отметки намеренно: пакет не должен молча переписывать то, что человек решил
+    раньше.
+  </p>
+
+  <div class="faces">
+    {% for row in faces %}
+    <figure>
+      <label>
+        <input type="checkbox" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}"
+               {% if not row.decision %}checked{% endif %}>
+        <a href="{{ prefix }}/media/{{ row.media_id }}">кадр</a>
+      </label>
+      {# Подтверждённое лицо вырезки больше не имеет — она удаляется вместе с
+         решением (раздел 2.5). Показывается кадр целиком: это тот же снимок,
+         который виден в галерее, и лишней копии биометрии он не создаёт. #}
+      {% if row.crop_key %}
+      <img src="{{ prefix }}/facecrop/{{ row.face_id }}" alt="" loading="lazy">
+      {% elif row.thumb_key %}
+      <img src="{{ prefix }}/thumb/{{ row.media_id }}" alt="" loading="lazy"
+           title="кадр целиком: вырезка удалена вместе с решением">
+      {% else %}
+      <div class="empty">вырезка не сохранена</div>
+      {% endif %}
+      <figcaption>
+        {{ "%.3f"|format(row.similarity or 0) }}{% if row.is_core %} · ядро{% endif %}
+        · {{ row.quality_bin }}<br>
+        {{ row.taken_at[:10] if row.taken_at else "дата неизвестна" }}
+        {% if row.decision == "confirmed" %}
+        <br><span class="pill">{{ row.decided_name or "подтверждено" }}</span>
+        {% elif row.decision == "not-in-directory" %}
+        <br><span class="pill">нет в справочнике</span>
+        {% endif %}
+      </figcaption>
+    </figure>
+    {% endfor %}
+  </div>
+</form>
+
+{% if offset or faces|length == limit %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/faces/cluster/{{ cluster.id }}?offset={{ [0, offset - limit] | max }}">← предыдущие</a>
+  {% endif %}
+  {% if faces|length == limit %}
+  <a href="{{ prefix }}/faces/cluster/{{ cluster.id }}?offset={{ offset + limit }}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endblock %}

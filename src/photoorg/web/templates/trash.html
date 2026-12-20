@@ -1,0 +1,148 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>Корзина</h2>
+
+{% if not state.enabled %}
+<p class="notice">
+  Корзина не настроена: в <code>config.toml</code> нет <code>[trash].path</code>.
+  Удаления без корзины в приложении не существует — путь обязан лежать на том же
+  томе, что и архив, иначе перенос стал бы копированием десятков гигабайт по сети.
+</p>
+<pre>[trash]
+path = "\\\\fileserver\\dd$\\Temp\\photoorg-trash"</pre>
+{% else %}
+
+<div class="tiles">
+  <div class="tile"><div class="value">{{ state.files }}</div>
+    <div class="title">файлов в корзине</div>
+    <div class="muted">{{ (state.bytes / 1048576) | round(1) }} МБ</div>
+  </div>
+  <div class="tile"><div class="value">{{ state.batches }}</div>
+    <div class="title">незакрытых пакетов</div>
+    <div class="muted">срок хранения {{ state.keep_days }} дней</div>
+  </div>
+  <div class="tile"><div class="value">{{ state.expired | length }}</div>
+    <div class="title">просрочено</div>
+    <div class="muted">сами не удаляются</div>
+  </div>
+</div>
+
+<p class="muted">
+  Файлы лежат в <code>{{ state.root }}</code> — на томе архива, поэтому перенос
+  стоит миллисекунды и обратим. Рядом с каждым пакетом лежит
+  <code>manifest.jsonl</code>: по нему файлы можно вернуть даже если база
+  потеряна.
+</p>
+
+<p class="notice">
+  Архив синхронизируется Syncthing и Resilio. Перенос файла в корзину выглядит
+  для них как удаление и расходится по всем узлам за минуты. Возврат отсюда
+  вернёт файл в этот архив, но на репликах, где версионирование не включено,
+  прежняя копия уже не хранится.
+</p>
+
+{% if not batches %}
+<p class="muted">Пакетов удаления не было.</p>
+{% else %}
+<table>
+  <tr><th>пакет</th><th>когда</th><th>причина</th><th>файлов</th>
+      <th>состояние</th><th></th></tr>
+  {% for row in batches %}
+  <tr>
+    <td><a href="{{ prefix }}/trash?batch={{ row.batch_id }}">{{ row.batch_id[:8] }}</a></td>
+    <td>{{ row.created_at[:19] | replace("T", " ") }}</td>
+    <td>{{ row.reason }}</td>
+    <td>{{ row.moved }} из {{ row.requested }}</td>
+    <td>
+      {%- if row.purged_at %}уничтожен
+      {%- elif row.restored_at %}возвращён
+      {%- elif row.moved + row.skipped < row.requested %}перенос прерван
+      {%- else %}в корзине {{ row.in_trash }}, {{ (row.bytes / 1048576) | round(1) }} МБ
+      {%- endif -%}
+    </td>
+    <td>
+      {% if not row.purged_at and not row.restored_at and row.moved + row.skipped < row.requested %}
+      <a href="{{ prefix }}/trash?batch={{ row.batch_id }}&amp;check=1">Проверить манифест</a>
+      {% elif not row.purged_at and row.in_trash %}
+      <form method="post" action="{{ prefix }}/trash/restore">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="batch" value="{{ row.batch_id }}">
+        <button>Вернуть в архив</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% if offset or batches | length == limit %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/trash?offset={{ [0, offset - limit] | max }}">← предыдущие</a>
+  {% endif %}
+  {% if batches | length == limit %}
+  <a href="{{ prefix }}/trash?offset={{ offset + limit }}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endif %}
+
+{% if batch %}
+<h2>Пакет {{ batch.batch_id[:8] }} — {{ batch.reason }}</h2>
+<p class="muted">{{ batch.root }}</p>
+{% set incomplete = not batch.purged_at and not batch.restored_at and batch.moved + batch.skipped < batch.requested %}
+{% if incomplete %}
+<p class="notice">Перенос прерван. Проверьте состав пакета по манифесту перед возвратом.</p>
+<p><a href="{{ prefix }}/trash?batch={{ batch.batch_id }}&amp;check=1">Проверить манифест</a></p>
+{% endif %}
+{% if problem %}<p class="notice">Не удалось проверить манифест. {{ problem }}</p>{% endif %}
+{% if recovery %}
+<p>Подтверждено для возврата: {{ recovery.ready }} из {{ recovery.total }}.</p>
+<ul>{% for row in recovery["items"] %}
+  <li>{{ row.rel_path }} — {{ row.verification }}, {{ row.destination_status }}</li>
+{% endfor %}</ul>
+{{ ui.pager(prefix ~ '/trash', 'batch=' ~ batch.batch_id ~ '&check=1', item_offset,
+            item_limit, recovery.total, parameter='item_offset') }}
+{% endif %}
+{% if incomplete %}
+<form method="post" action="{{ prefix }}/trash/restore">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch" value="{{ batch.batch_id }}">
+  <button>Проверить и вернуть в архив</button>
+</form>
+{% endif %}
+{% set batch_query = 'batch=' ~ batch.batch_id %}
+<p><a href="{{ prefix }}/trash?{{ batch_query }}{% if not failures %}&amp;failures=1{% endif %}">
+  {{ "Все элементы" if failures else "Только отказы" }}</a></p>
+<table>
+  <tr><th>состояние</th><th>файл</th><th>размер</th><th>почему</th></tr>
+  {% for item in items %}
+  <tr>
+    <td>
+      {%- if item.status == "moved" %}в корзине
+      {%- elif item.status == "restored" %}возвращён
+      {%- elif item.status == "purged" %}уничтожен
+      {%- elif item.status == "changed-before-delete" %}не тронут
+      {%- else %}{{ item.status }}{% endif -%}
+    </td>
+    <td>{{ item.rel_path }}</td>
+    <td>{{ (item.size / 1024) | round(0) | int }} КБ</td>
+    <td class="muted">{{ item.detail or "" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{{ ui.pager(prefix ~ '/trash', batch_query ~ ('&failures=1' if failures else ''), item_offset,
+            item_limit, item_total, parameter='item_offset') }}
+
+{% if not batch.purged_at and not incomplete %}
+<form method="post" action="{{ prefix }}/trash/purge">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch" value="{{ batch.batch_id }}">
+  <label><input type="checkbox" name="understood" value="1">
+    понимаю: файлы исчезнут навсегда, вместе с миниатюрами и вырезками лиц</label>
+  <button>Уничтожить пакет</button>
+</form>
+{% endif %}
+{% endif %}
+{% endif %}
+{% endblock %}

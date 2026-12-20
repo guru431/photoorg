@@ -1,0 +1,70 @@
+# --- Рабочие данные проекта -------------------------------------------------
+# PLAN.md раздел 7: весь каталог целиком, без исключений. Содержит БД,
+# миниатюры, face crops (биометрия), отчёты с реальными путями и именами,
+# модели и загруженный ExifTool.
+#
+# Две строки, а не одна: `data/` матчит только каталог. На debian это
+# символическая ссылка на состояние вне дерева проекта (см. deploy/README.md),
+# и под шаблон с косой чертой она не подпадала — `git status` показывал её как
+# неотслеживаемую, то есть предлагал закоммитить указатель на биометрию.
+data/
+/data
+
+# --- Локальная конфигурация -------------------------------------------------
+# config.example.toml коммитится, config.toml с реальными путями — нет.
+# То же для рабочего пространства: photoorg.toml перечисляет реальные архивы.
+config.toml
+config-*.toml
+photoorg.toml
+.env
+.env.*
+scratch/
+.tmp/
+
+# --- Дублирующая защита -----------------------------------------------------
+# На случай, если производный артефакт окажется вне data/. Это подстраховка,
+# а не основной механизм: основной — pre-commit hook (.githooks/pre-commit).
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.onnx
+*.jpg
+*.jpeg
+*.png
+# В индексе хук дополнительно сверяет SHA-256 каждого снимка стенда.
+!/docs/screenshots/compare.png
+!/docs/screenshots/dashboard.png
+!/docs/screenshots/day-mobile.png
+!/docs/screenshots/gallery.png
+!/docs/screenshots/photo-mobile.png
+!/docs/screenshots/sharpness.png
+!/docs/screenshots/story.png
+*.tif
+*.tiff
+*.heic
+*.webp
+reports/
+exports/
+logs/
+
+# --- Python -----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# --- Claude Code / agent-side ----------------------------------------------
+.claude/
+
+# --- Среда разработки -------------------------------------------------------
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

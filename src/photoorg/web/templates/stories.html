@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Семейные истории</h2>
+<p class="muted">
+  Компактная подборка кадров события: лучший кадр каждой серии, разные сцены,
+  подтверждённые люди и отдельные моменты. Подборка ничего не удаляет и ничего не
+  помечает — невыбранный кадр остаётся ровно тем, чем был.
+</p>
+
+<h2>Собрать подборку</h2>
+<form method="post" action="{{ prefix }}/story/build">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <select name="scope">
+    {%- for value, label in scopes %}
+    <option value="{{ value }}">{{ label }}</option>
+    {%- endfor %}
+  </select>
+  <input type="text" name="value" placeholder="папка, ГГГГ-ММ-ДД или id места"
+         required style="min-width:220px">
+  <input type="text" name="title" placeholder="название (необязательно)">
+  <input type="text" name="limit" value="{{ default_limit }}" size="4"
+         inputmode="numeric">
+  <button>Собрать</button>
+</form>
+<p class="muted">
+  Область задаётся тем же путём, что и в остальном интерфейсе: папка события —
+  как на странице «События», день — как в ленте, место — его номером со страницы
+  «Места».
+</p>
+
+{% if manifests %}
+<h2>Собранные подборки</h2>
+<table>
+  <tr><th>#</th><th>Название</th><th>Область</th><th>Кадров</th>
+      <th>Из них вручную</th><th>Обновлена</th></tr>
+  {% for row in manifests %}
+  <tr>
+    <td>{{ row.id }}</td>
+    <td><a href="{{ prefix }}/story/{{ row.id }}">{{ row.title }}</a></td>
+    <td class="muted">{{ titles.get(row.scope_type, row.scope_type) }}
+      {{ row.scope_value }}</td>
+    <td>{{ row.frames }}</td>
+    <td>{{ row.manual }}</td>
+    <td class="muted">{{ (row.updated_at or "")[:19] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">Подборок пока нет.</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,90 @@
+{# Одна подборка: что выбрано, почему и чем это заменить.
+
+   Причина стоит под каждым кадром не для красоты. Подборка без объяснения — это
+   «система решила», и заменить в ней что-то осмысленно нельзя: непонятно, что
+   именно ты отменяешь. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>{{ story.title }}</h2>
+<p class="muted">
+  {{ titles.get(story.scope_type, story.scope_type) }} {{ story.scope_value }} —
+  {{ items | length }} кадров, правило отбора {{ story.algorithm }}.
+  Оригиналы не изменялись, невыбранные кадры ничем не помечены.
+</p>
+
+<form method="post" action="{{ prefix }}/story/build" style="display:inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="scope" value="{{ story.scope_type }}">
+  <input type="hidden" name="value" value="{{ story.scope_value }}">
+  <input type="hidden" name="title" value="{{ story.title }}">
+  <input type="text" name="limit" value="{{ story.limit_frames }}" size="4"
+         inputmode="numeric">
+  <button>Пересобрать</button>
+</form>
+<p class="muted">Перед уменьшением подборки снимите закрепление с кадров,
+  которые можно заново отобрать при пересборке.</p>
+
+{# Выпуск — кнопка, а не ссылка: он создаёт на диске файл с личными кадрами.
+   Ссылка выпускала копию при каждом переходе и при prefetch'е браузера.
+
+   Обёртка — `div`, а не `p`: разбирая разметку, браузер закрывает абзац перед
+   блочной формой сам, и `display:inline` до форм уже не доходил — строка кнопок
+   разрывалась на два абзаца (FINDINGS, 2026-08-15). #}
+<div>
+  <form method="post" action="{{ prefix }}/story/{{ story.id }}/export"
+        style="display:inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button>Выпустить HTML-галерею</button>
+  </form>
+  <form method="post" action="{{ prefix }}/story/{{ story.id }}/export"
+        style="display:inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="pdf" value="1">
+    <button>контактный лист PDF</button>
+  </form>
+</div>
+
+<div class="grid">
+  {% for item in items %}
+  <div class="cell">
+    <a href="{{ prefix }}/media/{{ item.media_id }}">
+      {%- if item.cache_key %}
+      <img src="{{ prefix }}/thumb/{{ item.media_id }}" alt="" loading="lazy">
+      {%- else %}
+      <div class="empty">миниатюры нет</div>
+      {%- endif %}
+    </a>
+    <span>{{ item.position }}.
+      {%- if item.source == "manual" %} <span class="pill">выбран человеком</span>
+      {%- endif %}</span>
+    <span class="muted">{{ (item.taken_at or "")[:19] | replace("T", " ") }}</span>
+    <span class="muted">{{ item.reason }}</span>
+    <form method="post" action="{{ prefix }}/story/{{ story.id }}/replace">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="position" value="{{ item.position }}">
+      <input type="text" name="media" placeholder="id кадра" size="8"
+             inputmode="numeric" required>
+      <button>Заменить</button>
+    </form>
+    {% if item.source == "manual" %}
+    <form method="post" action="{{ prefix }}/story/{{ story.id }}/unpin">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="position" value="{{ item.position }}">
+      <input type="hidden" name="media" value="{{ item.media_id }}">
+      <button>Снять закрепление</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+
+<h2>Удалить подборку</h2>
+<form method="post" action="{{ prefix }}/story/{{ story.id }}/drop">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button>Удалить манифест</button>
+</form>
+<p class="muted">
+  Удаляется только сама подборка — список позиций. К фотографиям это отношения не
+  имеет: ни один кадр никуда не уезжает.
+</p>
+{% endblock %}

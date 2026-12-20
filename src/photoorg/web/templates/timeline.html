@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+{% if not years %}
+<h2>Лента пуста</h2>
+<p class="muted">
+  Индекс не содержит файлов с датой. Запустите <code>photoorg scan</code>.
+</p>
+{% else %}
+<h2>Съёмки по годам</h2>
+{% set top = years | map(attribute="files") | max %}
+{% for row in years %}
+{{ ui.bar(row.year, row.files, top, prefix ~ "/year/" ~ row.year) }}
+{% endfor %}
+<p class="muted">
+  Всего в индексе {{ stats.indexed }} файлов, миниатюр {{ stats.derivatives }},
+  ручных коррекций даты {{ stats.overrides }}.
+</p>
+{% if undated %}
+<p class="muted">Без даты: {{ undated }}.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

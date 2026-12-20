@@ -1,0 +1,78 @@
+{# Галерея с фильтрами. Значения фильтров — идентификаторы, а не имена: имя
+   человека не должно попадать в адресную строку и в историю браузера.
+
+   `count` — не число, а число вместе с признаком усечения: точный счёт выше
+   потолка стоит полного прохода по набору и ни на одно решение не влияет,
+   поэтому там честнее сказать «более N», чем показать точную цифру. #}
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% import "_actions.html" as act %}
+{% block main %}
+<h2>Галерея — найдено
+  {{- " более " ~ count.total if count.truncated else " " ~ count.total }}</h2>
+
+<form method="get" action="{{ prefix }}/gallery">
+  {% if tag_key %}<input type="hidden" name="tag_key" value="{{ tag_key }}">
+  {% elif filters.tag %}<input type="hidden" name="tag" value="{{ filters.tag }}">{% endif %}
+  {% if filters.bbox %}<input type="hidden" name="bbox" value="{{ filters.bbox | join(',') }}">{% endif %}
+  {%- for name, current, choices in selects %}
+  <select name="{{ name }}">
+    {%- for value, label in choices %}
+    <option value="{{ value }}"
+      {{- " selected" if value | string == (current if current is not none else "") | string }}>{{ label }}</option>
+    {%- endfor %}
+  </select>
+  {%- endfor %}
+  <button>Показать</button>
+</form>
+
+{% if filters.tag %}
+<p class="notice">Показаны кадры с тегом <b>{{ filters.tag }}</b>.
+  <a href="{{ prefix }}/gallery{{ without_tag }}">Снять фильтр тега</a> ·
+  <a href="{{ prefix }}/tags">Все теги</a>
+</p>
+{% endif %}
+
+{% if filters.person_id %}
+<p class="muted">Показаны только <b>подтверждённые</b> лица этого человека:
+  предположения в фильтр не попадают.</p>
+{% endif %}
+
+{% if filters.bbox %}
+<p class="notice">
+  Показаны кадры внутри прямоугольника, выделенного на карте:
+  {{ "%.4f" | format(filters.bbox[1]) }}…{{ "%.4f" | format(filters.bbox[3]) }} с. ш.,
+  {{ "%.4f" | format(filters.bbox[0]) }}…{{ "%.4f" | format(filters.bbox[2]) }} в. д.
+  <a href="{{ prefix }}/gallery{{ without_bbox }}">Снять ограничение</a> ·
+  <a href="{{ prefix }}/map{{ without_bbox }}">вернуться к карте</a>
+</p>
+{% else %}
+<p><a href="{{ prefix }}/map{{ without_bbox }}">Показать на карте</a></p>
+{% endif %}
+
+<form method="post" action="{{ prefix }}/geo/place-media">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {{ ui.grid(items, prefix, empty="Под эти условия ничего не подходит",
+             show_score=(filters.sort == "blur"),
+             select=("media" if items else none)) }}
+  {% if items %}
+  <fieldset><legend>Координата выбранным кадрам</legend>
+    <input type="text" name="lat" placeholder="широта" required>
+    <input type="text" name="lon" placeholder="долгота" required>
+    <input type="text" name="radius" placeholder="радиус, м (500)">
+    <label><input type="checkbox" name="only_without" value="1" checked>
+      только без координат</label>
+    <button>Поставить координату</button>
+    <p class="muted">Координата ставится с источником <code>manual</code>, а
+      радиус — это заявленная точность: человек указывает, где была съёмка, а не
+      где стоял фотограф. Готовую пару чисел даёт карта — нажатие по ней
+      показывает координату точки.</p>
+  </fieldset>
+  {{ act.exif_submit(prefix) }}
+  {{ act.trash_submit(prefix, "blur" if filters.sort == "blur" else "manual") }}
+  {% endif %}
+</form>
+
+{{ ui.pager(prefix ~ "/gallery", query, offset, limit, count.total,
+            count.truncated) }}
+{% endblock %}

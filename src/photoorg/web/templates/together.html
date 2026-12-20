@@ -1,0 +1,57 @@
+{# Матрица совместных появлений. Ни одного вывода о родстве и ни одного
+   названия связи: считаются кадры, события и годы, и только они. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>Кто был вместе</h2>
+<p class="muted">
+  Пары людей, попавшие в один кадр, от частых к редким. Считаются только
+  подтверждённые присвоения: предположения системы читались бы здесь как факт
+  жизни. Ни родство, ни характер связи не выводятся — это счётчик разметки.
+</p>
+
+<p class="notice">
+  В архиве размечено <b>{{ coverage.marked }}</b> кадров из
+  <b>{{ coverage.indexed }}</b> ({{ coverage.share|share_pct }}), людей с
+  подтверждениями — <b>{{ coverage.people }}</b>. Пустая строка ниже означает,
+  что таких кадров не размечено, а не что люди не встречались.
+</p>
+
+<form method="get" action="{{ prefix }}/together">
+  <label>Не меньше кадров
+    <input type="number" name="min" value="{{ min_media }}" min="1" size="4">
+  </label>
+  <button type="submit">Показать</button>
+</form>
+
+{% if pairs %}
+<table>
+  <tr><th>Кто</th><th>С кем</th><th>Кадров</th><th>Событий</th>
+      <th>Годы</th><th></th></tr>
+  {% for row in pairs %}
+  <tr>
+    <td><a href="{{ prefix }}/gallery?person={{ row.first_id }}">{{
+        names[row.first_id] }}</a></td>
+    <td><a href="{{ prefix }}/gallery?person={{ row.second_id }}">{{
+        names[row.second_id] }}</a></td>
+    <td>{{ row.media }}</td>
+    <td>{{ row.events }}</td>
+    {# Годы могут быть неизвестны целиком: пара, у которой все совместные кадры
+       без действующей даты, — это про даты, а не про отсутствие пары. #}
+    <td>{% if row.first_year %}{{ row.first_year }}{% if
+        row.last_year != row.first_year %}—{{ row.last_year }}{% endif %}{%
+        else %}<span class="muted">без даты</span>{% endif %}{% if
+        row.undated and row.first_year %} <span class="muted">(+{{
+        row.undated }} без даты)</span>{% endif %}</td>
+    <td><a href="{{ prefix }}/together/{{ row.first_id }}-{{
+        row.second_id }}">по годам</a></td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="notice">
+  Пар с таким числом общих кадров нет. Это утверждение о разметке: чтобы оно
+  стало утверждением о людях, размечены должны быть хотя бы те кадры, где они
+  могли встретиться.
+</p>
+{% endif %}
+{% endblock %}

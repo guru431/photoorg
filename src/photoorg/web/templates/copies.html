@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Копии между архивами</h2>
+
+<p class="muted">
+  Одно и то же содержимое, лежащее в разных архивах рабочего пространства.
+  Основание — полная контрольная сумма и размер, а не похожесть кадров: соседний
+  кадр съёмки похож на предыдущий сильнее, чем пересохранённая копия на оригинал.
+  Экран ничего не сливает и не удаляет — он показывает, где что лежит.
+</p>
+
+{% if archives | length < 2 %}
+<p class="notice">
+  В рабочем пространстве один архив — сравнивать не с чем. Второй добавляется в
+  <code>photoorg.toml</code>, а принесённая папка открывается временно:
+  <code>photoorg scratch open &lt;папка&gt;</code>.
+</p>
+{% elif not groups %}
+<p class="notice">
+  Общего содержимого не найдено. Это может означать и то, что полные суммы
+  посчитаны не у всех файлов: их считает <code>photoorg dups scan --near</code>.
+</p>
+{% else %}
+<div class="tiles">
+  <div class="tile"><div class="value">{{ groups | length }}</div>
+    <div class="title">групп общего содержимого</div>
+    <div class="muted">показаны самые крупные</div>
+  </div>
+  <div class="tile"><div class="value">{{ wasted | bytes }}</div>
+    <div class="title">занимают лишние экземпляры</div>
+    <div class="muted">если бы остался один</div>
+  </div>
+</div>
+
+<table>
+  <tr><th>размер</th><th>содержимое</th><th>где лежит</th></tr>
+  {% for group in groups %}
+  <tr>
+    <td>{{ group.size | bytes }}</td>
+    <td class="muted">{{ group.content_hash[:12] }}…</td>
+    <td>
+      {% for place in group.places %}
+      <a href="{{ root }}/a/{{ place.archive_id }}/media/{{ place.media_id }}">
+        {{ place.archive_title }}</a>: {{ place.rel_path }}
+      {%- if place.state != "indexed" %} <span class="pill">{{ place.state }}</span>
+      {%- endif %}<br>
+      {% endfor %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

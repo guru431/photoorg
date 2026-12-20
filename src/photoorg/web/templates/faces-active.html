@@ -1,0 +1,134 @@
+{# Очередь лиц по ожидаемой пользе.
+
+   На карточке три лица подряд: спорное и два кандидата. Имена рядом с числами
+   не заменяют картинок — сходство 0.61 против 0.58 ничего не решает, пока не
+   видно, кто это. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>Очередь по пользе</h2>
+<p class="muted">
+  Задание здесь — лицо, у которого есть <b>два</b> правдоподобных ответа: либо
+  предложение с близким конкурентом, либо смешанный кластер, внутри которого уже
+  подтверждены разные люди. Порядок — по ожидаемой пользе подтверждения, а не по
+  качеству рамки: крупное чистое лицо человека с двумя сотнями подтверждений
+  стоит почти ничего, спорное лицо в кластере из шестисот кадров решает судьбу
+  шестисот кадров.
+</p>
+<p class="muted">
+  <b>польза = неопределённость × охват × нехватка эталонов.</b>
+  Неопределённость — насколько близки кандидаты (отрыв больше {{ margin_wide }}
+  означает, что вопроса нет). Охват — сколько ещё не решённых лиц в том же
+  кластере. Нехватка эталонов — {{ coverage_bonus }}, если у ведущего кандидата
+  нет прототипа на возрастной интервал этого кадра: такой период сейчас не
+  распознаётся вовсе. Произведение, а не сумма: нулевой множитель обязан
+  обнулять пользу целиком. Все три числа стоят на карточке отдельно.
+</p>
+<p class="muted">
+  Ни одно подтверждение здесь не происходит само, и порогов эта страница не
+  двигает. Она меняет порядок вопросов; отвечает человек.
+</p>
+
+{% if not result.tasks %}
+<p class="notice">
+  Спорных заданий нет. Так бывает по трём причинам, и они разные:
+  предложения не считались ({{ state.suggestions }} шт. в базе), кластеры со
+  смешанным составом ещё не появились, или всё спорное уже решено. Порядок
+  действий обычный: разметить крупные кластеры, затем
+  <code>photoorg faces suggest</code>. Обычная очередь —
+  <a href="{{ prefix }}/faces/queue">Очередь лиц</a>.
+</p>
+{% else %}
+<p class="muted">
+  Рассмотрено кандидатов: {{ result.considered }}, из них спорных
+  {{ result.matched }}; показано {{ result.tasks | length }}.
+  {%- if result.truncated %} Срез упёрся в потолок {{ result.scan_limit }} —
+  за ним остались задания с меньшими кластерами и большими отрывами.{% endif %}
+</p>
+
+{% for task in result.tasks %}
+<article class="duel">
+  <div class="duel-face">
+    <div class="duel-title">спорное лицо</div>
+    {%- if task.crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ task.face_id }}" alt="" loading="lazy">
+    {%- elif task.thumb_key %}
+    <img src="{{ prefix }}/thumb/{{ task.media_id }}" alt="" loading="lazy"
+         title="Кадр целиком: вырезки нет">
+    {%- else %}<div class="empty">вырезки нет</div>{% endif %}
+    <div class="muted">
+      <a href="{{ prefix }}/media/{{ task.media_id }}">{{
+        task.rel_path.rsplit("\\", 1)[-1] }}</a><br>
+      {{ (task.taken_at or "")[:10] }} · {{ task.quality_bin or "?" }}
+      {%- if task.age is not none %} · на вид ~{{ task.age | round | int }}
+      {%- endif %}<br>
+      <a href="{{ prefix }}/faces/similar/{{ task.face_id }}">похожие</a>
+    </div>
+  </div>
+
+  {% for side, person in [("первый", task.first), ("второй", task.second)] %}
+  <div class="duel-face">
+    <div class="duel-title">{{ side }}: {{ person.name }}</div>
+    {%- set shot = portraits.get(person.id) %}
+    {%- if shot and shot.crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ shot.face_id }}" alt="" loading="lazy">
+    {%- elif shot %}
+    <img src="{{ prefix }}/thumb/{{ shot.media_id }}" alt="" loading="lazy">
+    {%- else %}<div class="empty">эталона нет</div>{% endif %}
+    <div class="muted">
+      {%- if person.similarity is not none %}сходство
+      {{ "%.3f" | format(person.similarity) }}
+      {%- elif person.confirmed %}подтверждений в кластере: {{ person.confirmed }}
+      {%- endif %}<br>
+      <a href="{{ prefix }}/person/{{ person.id }}">карточка человека</a>
+    </div>
+  </div>
+  {% endfor %}
+
+  <div class="duel-score">
+    <div class="duel-title">польза {{ task.score }}</div>
+    <ul>
+      {% for part in task.parts %}
+      <li><b>{{ part.name }}</b> — {{ part.value }}<br>
+        <span class="muted">{{ part.detail }}</span></li>
+      {% endfor %}
+    </ul>
+    {%- if task.cluster_id %}
+    <p class="muted">
+      <a href="{{ prefix }}/faces/cluster/{{ task.cluster_id }}">кластер
+        #{{ task.cluster_id }}</a>, {{ task.cluster_size }} лиц
+      {%- if task.mixed %} · <span class="pill">смешанный</span>{% endif %}
+    </p>
+    {%- endif %}
+
+    <form method="post" action="{{ prefix }}/faces/active/decide">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="face" value="{{ task.face_id }}|{{ task.snapshot }}">
+      <input type="hidden" name="first" value="{{ task.first.id }}">
+      <input type="hidden" name="second" value="{{ task.second.id }}">
+      {%- if task.cluster_id %}
+      <input type="hidden" name="cluster" value="{{ task.cluster_id }}">
+      {%- endif %}
+      <button name="action" value="first">первый</button>
+      <button name="action" value="second">второй</button>
+      <button name="action" value="none" title="лицо не принадлежит этим двоим">
+        ни один</button>
+      {%- if task.cluster_id %}
+      <button name="action" value="mixed"
+              title="кластер склеил разных людей — открыть его и разделить">
+        смешанный кластер</button>
+      {%- endif %}
+    </form>
+  </div>
+</article>
+{% endfor %}
+
+<p class="muted">
+  «Ни один» — это два отказа, а не «нет в справочнике»: сказано, что лицо не
+  принадлежит <b>этим двоим</b>, и остальные кандидаты остаются возможными.
+  «Смешанный кластер» ничего не решает о людях и ничего не пишет в производные
+  данные — кластеры пересобираются с нуля, и флаг на строке кластера исчез бы
+  при следующем пересчёте. Он записывает решение в журнал и открывает кластер,
+  где лица видны и где живёт разделение.
+</p>
+{% endif %}
+{% endblock %}

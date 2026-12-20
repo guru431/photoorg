@@ -1,0 +1,54 @@
+{# Курируемые события: граница, проведённая человеком поверх папок.
+   Автоматических предложений здесь нет намеренно — сливать чужие эпизоды
+   дешевле, чем потом их разделять. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>Курируемые события</h2>
+<p class="muted">
+  Слой поверх папок: одна поездка, снятая на камеру и телефон, лежит в двух
+  каталогах, а длинная папка содержит несколько независимых эпизодов.
+  Оригиналы не двигаются и не переименовываются — состав хранится ключами папок,
+  поэтому кадр, добавленный туда завтрашним сканом, попадёт в событие сам.
+</p>
+
+{% if events %}
+<table>
+  <tr><th>Название</th><th>Папок</th><th>Заведено</th><th>Почему</th><th></th></tr>
+  {% for row in events %}
+  <tr>
+    <td><a href="{{ prefix }}/curated/{{ row.id }}">{{ row.title }}</a></td>
+    <td>{{ row.folders }}</td>
+    <td>{{ row.created_at[:10] }}</td>
+    <td class="muted">{{ row.reason or "—" }}</td>
+    <td>
+      <form method="post" action="{{ prefix }}/curated/{{ row.id }}/drop">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <button>Убрать</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="notice">
+  Курируемых событий нет. Это нормальное состояние: пока границы папок совпадают
+  с границами событий, слой не нужен.
+</p>
+{% endif %}
+
+<h2>Собрать событие</h2>
+<form method="post" action="{{ prefix }}/curated/create">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="title" placeholder="название события" required>
+  <input type="text" name="reason" placeholder="почему граница здесь">
+  <p class="muted">Папки — по одной в строке, как они лежат в архиве:</p>
+  <textarea name="folders" rows="4" cols="60" required
+            placeholder="2019\Крым&#10;2019\Крым (телефон)"></textarea>
+  <button type="submit">Собрать</button>
+</form>
+<p class="muted">
+  Минимум две папки: событие из одной — это и есть папка, и слой ей ничего не
+  добавляет. Границы система не предлагает: объяснение пишет человек, и оно и
+  есть то новое, чего в дереве каталогов нет.
+</p>
+{% endblock %}

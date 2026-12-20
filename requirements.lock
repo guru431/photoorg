@@ -1,0 +1,103 @@
+# Зафиксированные зависимости, проверенные 2026-08-02 на целевой машине
+# (Windows 11 x64, Python 3.14.2). Для каждого пакета получено бинарное колесо
+# cp314-win_amd64 либо переносимое abi3/py3-none-any — сборки из исходников нет.
+#
+#   .venv\Scripts\python -m pip install --require-hashes -r requirements.lock
+#
+# Раздел 6.1 плана: проверка бинарных колёс выполняется до написания кода.
+
+# --- Обработка изображений ---------------------------------------------------
+pillow==12.3.0 \
+    --hash=sha256:fdafc9cce40277e0f7a0feabce0ee50dd2fa1800f3b38015e51296b5e814048d
+opencv-python-headless==5.0.0.93 \
+    --hash=sha256:829717b6a95554f273e49e357cee3b3a2a26b6f4842fbc1bed2b45bdd8f87e0e
+
+# --- Численные операции ------------------------------------------------------
+numpy==2.5.1 \
+    --hash=sha256:24d0eb82c0541d3415a33425db64ae439dffccd7b4dbcb30e7c35120205c506a
+
+# --- Инференс моделей (только CPUExecutionProvider, раздел 21.2) --------------
+onnxruntime==1.28.0 \
+    --hash=sha256:f2a3b9e30ce880d4ca54999cb313569e36da4f62eefe25f87be18f43e9a3a4d5
+flatbuffers==25.12.19 \
+    --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
+protobuf==7.35.1 \
+    --hash=sha256:230a75ddfc2de4806e56696ce9640c1cdfdb6543b7cfce98d42a4c0a0e7bdb87
+packaging==26.2 \
+    --hash=sha256:5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e
+
+# --- Веб-интерфейс (этап 1a дашборда) ----------------------------------------
+# Проверено 2026-08-06: все колёса либо py3-none-any, либо cp314-win_amd64.
+# Сборки из исходников нет ни у одного пакета — условие раздела 6.1 плана
+# соблюдено и для веб-стека.
+fastapi==0.136.1 \
+    --hash=sha256:a6e9d7eeada96c93a4d69cb03836b44fa34e2854accb7244a1ece36cd4781c3f
+starlette==1.4.1 \
+    --hash=sha256:7d078e0fbefae0d2cecfb80a799d6fb84b1c0c6acd4f14ac79d17d0e7ec27f19
+uvicorn==0.40.0 \
+    --hash=sha256:c6c8f55bc8bf13eb6fa9ff87ad62308bbbc33d0b67f84293151efe87e0d5f2ee
+jinja2==3.1.6 \
+    --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+markupsafe==3.0.3 \
+    --hash=sha256:bdc919ead48f234740ad807933cdf545180bfbe9342c2bb451556db2ed958581
+# 0.0.22 затронут шестью действующими advisory разбора multipart
+# (CVE-2026-53537/53538/53539/53540, CVE-2026-40347, CVE-2026-42561; проверено
+# по api.osv.dev 2026-08-12). Класс воздействия — исчерпание CPU и памяти
+# парсером, а не обход авторизации; форма входа доступна до сессии, поэтому
+# порог обновления низкий. Полный набор закрыт в 0.0.31, взято 0.0.32.
+python-multipart==0.0.32 \
+    --hash=sha256:ff6d3f776f16878c894e52e107296ffc890e913c611b1a4ec6c44e2821fe2e23
+
+# Транзитивные зависимости FastAPI. Перечислены поимённо: `--require-hashes`
+# отвергает установку, если хоть один пакет цепочки не назван и не захэширован.
+pydantic==2.13.4 \
+    --hash=sha256:45a282cde31d808236fd7ea9d919b128653c8b38b393d1c4ab335c62924d9aba
+pydantic-core==2.46.4 \
+    --hash=sha256:811ff8e9c313ab425368bcbb36e5c4ebd7108c2bbf4e4089cfbb0b01eff63fac
+annotated-types==0.8.0 \
+    --hash=sha256:f072f4d804ea359e4eaf198b1af7a8b0943881a87f31bb764f8bf219bb9419e0
+annotated-doc==0.0.5 \
+    --hash=sha256:117bac03a25ede5df5440e855b32d556049ca169ead221505badf432fed4b101
+typing-inspection==0.4.2 \
+    --hash=sha256:4ed1cacbdc298c220f1bd249ed5287caa16f34d44ef4e9c3d0cbad5b521545e7
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+anyio==4.14.2 \
+    --hash=sha256:9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494
+idna==3.18 \
+    --hash=sha256:7f952cbe720b688055e3f87de14f5c3e5fdaa8bc3928985c4077ca689de849a2
+click==8.4.2 \
+    --hash=sha256:e6f9f66136c816745b9d65817da91d61d957fb16e02e4dcd0552553c5a197b76
+h11==0.16.0 \
+    --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86
+
+# --- HTTP клиент тайлов (рабочая зависимость) ---------------------------------
+httpx==0.28.1 \
+    --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
+httpcore==1.0.9 \
+    --hash=sha256:2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55
+certifi==2026.10.23 \
+    --hash=sha256:e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1
+
+# --- Тесты -------------------------------------------------------------------
+pytest==9.1.1 \
+    --hash=sha256:37a86b45efb9a47a61a36449063e8e18d0cab3161329fc099eb21783169c4f0c
+pluggy==1.6.0 \
+    --hash=sha256:e920276dd6813095e9377c0bc5566d94c932c33b27a3e3945d8389c374dd4746
+iniconfig==2.3.0 \
+    --hash=sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12
+pygments==2.20.0 \
+    --hash=sha256:81a9e26dd42fd28a23a2d169d86d7ac03b46e2f8b59ed4698fb4785f946d0176
+colorama==0.4.6 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+# pytest-timeout — `timeout = 30` в pyproject: без пакета pytest лишь предупреждает
+# «Unknown config option», и зависший тест держит прогон. В замок не попал при
+# добавлении 2026-09-30, найдено барьером выката 2026-10-04. Колесо py3-none-any.
+pytest-timeout==2.4.0 \
+    --hash=sha256:c42667e5cdadb151aeb5b26d114aff6bdf5a907f176a007a30b940d3d865b5c2
+
+# --- Статическая проверка ----------------------------------------------------
+# Версия закреплена намеренно: без этого результат `ruff check` зависел бы от
+# случайно установленного глобального Ruff, а барьер — от машины.
+ruff==0.15.22 \
+    --hash=sha256:9be63ba1eb936acd2d1342fb8337c356353706fce233b2a15a09a97037e6acde

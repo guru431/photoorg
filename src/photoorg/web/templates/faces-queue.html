@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% import "_faces.html" as fc %}
+{% block main %}
+<h2>Очередь лиц</h2>
+<p><a href="{{ prefix }}/faces/deferred">Отложенные лица ({{ deferred }})</a> ·
+   <a href="{{ prefix }}/faces/orphans">Привязка сохранённых решений</a></p>
+<p class="muted">
+  Лица, которые система уверенно не опознала: слишком маленькие, размытые, в
+  профиль или просто незнакомые. Пакетное подтверждение для нижнего бина
+  недоступно при любом сходстве.
+</p>
+{% if not state.prototypes %}
+<p class="notice">
+  <b>Система сейчас не пытается никого узнать, и это не сбой интерфейса.</b>
+  Прототипов нет ни у кого{% if state.confirmed %}, хотя подтверждений уже
+  {{ state.confirmed }}{% endif %}: прототип интервала требует хотя бы одного
+  эталона, подтверждённого <b>вручную</b>, а пакетное подтверждение из кластера
+  им не является — интервал, закрытый одними догадками, узнавал бы человека
+  только на той съёмке, где его размечали.
+  {% if not state.manual %}
+  Ручных подтверждений пока ноль. Отметьте прямо здесь несколько лиц каждого
+  человека кнопкой «это он» — этого достаточно, чтобы прототипы появились.
+  Либо разрешите взять в эталоны уже сделанные пакетные подтверждения: это
+  отдельное решение, и принимает его человек командой.
+  {% endif %}
+  Затем пересчитайте предложения:
+</p>
+<pre>photoorg person prototype --all
+photoorg faces suggest</pre>
+{% elif not state.suggestions %}
+<p class="notice">
+  Прототипы есть ({{ state.prototypes }}), а предложений нет: после последних
+  подтверждений <code>photoorg faces suggest</code> не запускался.
+</p>
+<pre>photoorg faces suggest</pre>
+{% endif %}
+
+<p class="muted">
+  Под лицом стоит то, что о нём известно: оценка возраста, ближайший человек со
+  сходством, догадка его кластера — либо честное «ни на кого не похоже».
+  Догадка подставлена в список, но решением не становится: нажать «это он» всё
+  равно должен человек.
+</p>
+<p class="muted">
+  Список кандидатов свой у каждого лица. <b>Убраны</b> те, кто на этом кадре
+  быть не мог, — родившиеся позже года съёмки; это факт, а не оценка.
+  <b>Отсортированы</b> остальные по тому, насколько возраст человека на дату
+  съёмки близок к оценке модели. Оценка ошибается в среднем на 7.5 года
+  (замер на подтверждённых лицах этого архива), поэтому она только меняет
+  порядок и никого не убирает. Пол показывается лишь там, где модель оценила
+  возраст в 18 лет и больше: на детских лицах она угадывает его хуже монетки —
+  18% на замере.
+</p>
+<p class="muted">Бин качества:
+  {%- for value, label in [("", "любой"), ("high", "high"), ("mid", "mid"),
+                           ("low", "low")] %}
+  {% if value == (quality_bin or "") %}<b>{{ label }}</b>{% else %}<a
+     href="{{ prefix }}/faces/queue{{ '?bin=' ~ value if value }}">{{ label }}</a>
+  {%- endif %}{% if not loop.last %} · {% endif %}
+  {%- endfor %}
+</p>
+
+{% if not items %}
+<p class="muted">Очередь пуста.</p>
+{% else %}
+<div class="faces">
+  {% for item in items %}
+  <figure>
+    <a href="{{ prefix }}/media/{{ item.media_id }}">{{ fc.picture(prefix, item) }}</a>
+    <figcaption>{{ item.quality_bin or "?" }} · уверенность
+      {{ "%.2f" | format(item.det_score) }}
+      {%- if item.age is not none %}<br>на вид ~{{ item.age | round | int }} лет
+      {%- if item.gender %} ·
+      {{ "мужчина" if item.gender == "male" else "женщина" }}{% endif %}
+      {%- endif %}
+      {%- if item.suggested_name %}<br>ближе всех {{ item.suggested_name }}
+      {{ "%.2f" | format(item.similarity or 0) }} — ниже порога
+      {%- elif item.cluster_name %}<br>кластер
+      <a href="{{ prefix }}/faces/cluster/{{ item.cluster_id }}">похож на
+        {{ item.cluster_name }}</a>
+      {%- else %}<br>ни на кого не похоже{% endif -%}
+    </figcaption>
+    {%- set hint = item.suggested_id or item.cluster_person_id %}
+    <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
+      {%- if people %}
+      <select name="person">
+        {#- Пустой вариант первым и выбранным, если догадки нет: список,
+            открытый на первом имени справочника, означал бы, что одно
+            неосторожное нажатие приписывает лицо случайному человеку.
+            Дальше — кандидаты в порядке правдоподобия по возрасту; тот, кого
+            на этом кадре быть не могло, в список не попал вовсе. #}
+        <option value="">— кто это? —</option>
+        {%- for row in item.candidates %}
+        <option value="{{ row.id }}"
+                {%- if row.id == hint %} selected{% endif %}>{{ row.name }}</option>
+        {%- endfor %}
+      </select>
+      <button name="action" value="confirm">это он</button>
+      {%- endif %}
+      <button name="action" value="not-in-directory">чужой</button>
+    </form>
+    <details><summary>Отложить</summary>
+      <form method="post" action="{{ prefix }}/face/defer">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
+        <input name="reason" maxlength="1000" placeholder="причина (необязательно)" aria-label="Причина отсрочки">
+        <label>Вернуть в очередь (UTC) <input type="date" name="until"></label>
+        <button>отложить</button>
+      </form>
+    </details>
+  </figure>
+  {% endfor %}
+</div>
+{% if not people %}
+<p class="muted">Справочник пуст — сначала заведите людей на странице
+  <a href="{{ root }}/people">Люди</a>.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

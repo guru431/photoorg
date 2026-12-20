@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Сдвинуть дату папки</h2>
+<p class="muted">
+  {{ rel_dir }} — {{ frames }} кадров, сдвиг {{ offset }}
+  ({{ seconds }} секунд).
+</p>
+
+<h2>Что станет устаревшим</h2>
+{% if impacts %}
+<table>
+  <tr><th>результат</th><th>затронет</th><th>подробности</th>
+      <th>чем пересчитать</th></tr>
+  {% for row in impacts %}
+  <tr>
+    <td>{{ row.node.title }}</td>
+    <td>{{ row.affected if row.affected is not none else "?" }}</td>
+    <td class="muted">{{ row.detail }}</td>
+    <td><code>{{ row.node.command }}</code>
+      {% if not row.node.safe %}<br><span class="pill">трогает решения
+        человека</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">Ничего производного эти кадры пока не затрагивают.</p>
+{% endif %}
+
+<p class="notice">
+  Кандидат координаты вычислен из даты кадра: и точка по треку в момент съёмки,
+  и <code>GPSDateStamp</code>. После сдвига такие кандидаты помечаются
+  устаревшими, а запись координат в оригиналы отказывается работать, пока они
+  есть. Подтверждения человека снимаются только явной командой
+  <code>photoorg geo revoke-stale</code>.
+</p>
+
+<form method="post" action="{{ prefix }}/event/date-shift">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="dir" value="{{ rel_dir }}">
+  <input type="hidden" name="offset" value="{{ offset }}">
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <input type="hidden" name="confirm" value="1">
+  <button type="submit">Сдвинуть</button>
+  <a href="{{ prefix }}/events">Отмена</a>
+</form>
+<p class="muted">
+  Коррекция обратима: она не трогает ни EXIF, ни исходную дату в индексе, и
+  снимается кнопкой на странице события.
+</p>
+{% endblock %}

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block main %}
+{% if plan %}
+<h2>Ручная привязка</h2>
+<p><a href="{{ prefix }}/geo/manual">← История ручных привязок</a></p>
+<p>Новых привязок {{ plan.placed - plan.replaced }}, заменено {{ plan.replaced }},
+  пропущено {{ plan.chosen - plan.placed }}.</p>
+{% if plan.undone_at %}
+<p class="notice">Прежние координаты восстановлены.</p>
+{% elif plan.conflicts or plan.missing %}
+<p class="notice">Пакет целиком отменить нельзя. Изменились {{ plan.conflicts|length }}
+  кадров, больше нет в пакете {{ plan.missing }}.</p>
+{% if plan.conflicts %}
+<ul>
+  {% for frame in plan.conflicts %}
+  <li><a href="{{ prefix }}/media/{{ frame.id }}">{{ frame.name }}</a> — {{ frame.reason }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% else %}
+<form method="post" action="{{ prefix }}/geo/manual/undo">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch" value="{{ plan.id }}">
+  <button>Восстановить прежние координаты {{ plan.placed }} кадров</button>
+</form>
+{% endif %}
+{% else %}
+<h2>История ручных привязок</h2>
+<p><a href="{{ prefix }}/geo/candidates">← Координаты</a></p>
+{% if batches %}
+<table>
+  <tr><th>Пакет</th><th>Новые привязки</th><th>Замены</th><th>Пропуски</th><th>Статус</th></tr>
+  {% for batch in batches %}
+  <tr>
+    <td><a href="{{ prefix }}/geo/manual?batch={{ batch.id }}">{{ batch.created_at[:19] }}</a></td>
+    <td>{{ batch.placed - batch.replaced }}</td>
+    <td>{{ batch.replaced }}</td>
+    <td>{{ batch.chosen - batch.placed }}</td>
+    <td>{{ "отменён" if batch.undone_at else "применён" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">Пакетов ручной привязки пока нет.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

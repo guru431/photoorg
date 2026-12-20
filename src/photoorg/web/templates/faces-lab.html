@@ -1,0 +1,213 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Качество распознавания</h2>
+<p class="muted">
+  Всё на этой странице считается только на замороженной калибровочной выборке:
+  лица, не участвовавшие в построении эталонов. Отпечаток манифеста —
+  <code>{{ (result.manifest_hash or "нет")[:16] }}</code>. Метрики, полученные на
+  другом разделении, с этими сравнивать нельзя. Здесь выбирают пороги и смотрят
+  ошибки, поэтому эта выборка не является независимым финальным контролем и
+  не разрешает автоматическое подтверждение.
+</p>
+
+{% if result.refused %}
+<p class="notice">{{ result.refused }}</p>
+{% else %}
+
+<form method="get" action="{{ prefix }}/faces/lab">
+  <label>порог сходства
+    <input type="text" name="high" size="6"
+           value="{{ "%.2f"|format(result.similarity_high) }}"></label>
+  <label>минимальный отрыв
+    <input type="text" name="margin" size="6"
+           value="{{ "%.2f"|format(result.margin_min) }}"></label>
+  <select name="person">
+    <option value="">любой человек</option>
+    {% for row in people %}
+    <option value="{{ row.id }}"{% if row.id == person_id %} selected{% endif %}>
+      {{ row.name }}</option>
+    {% endfor %}
+  </select>
+  <select name="decade">
+    <option value="">любое десятилетие</option>
+    {% for item in decades %}
+    <option value="{{ item }}"{% if item == decade %} selected{% endif %}>
+      {{ item }}-е</option>
+    {% endfor %}
+  </select>
+  <select name="bin">
+    <option value="">любое качество лица</option>
+    {% for item in bins %}
+    <option value="{{ item }}"{% if item == quality_bin %} selected{% endif %}>
+      {{ item }}</option>
+    {% endfor %}
+  </select>
+  <button>Пересчитать</button>
+</form>
+
+<div class="tiles">
+  <div class="tile"><div class="value">{{ result.holdout }}</div>
+    <div class="title">проверочных лиц</div>
+    <div class="muted">не участвуют в эталонах</div></div>
+  <div class="tile"><div class="value">{{ result.distractors }}</div>
+    <div class="title">дистракторов</div>
+    <div class="muted">без них ложное принятие не считается</div></div>
+  <div class="tile"><div class="value">
+      {% if result.precision is none %}—{% else %}{{
+        "%.1f%%"|format(result.precision * 100) }}{% endif %}</div>
+    <div class="title">точность в пакетной зоне</div>
+    <div class="muted">нижняя граница {{
+      "%.1f%%"|format(result.precision_low * 100) }}</div></div>
+  <div class="tile"><div class="value">
+      {% if result.far is none %}—{% else %}{{ "%.1f%%"|format(result.far * 100) }}
+      {% endif %}</div>
+    <div class="title">ложных принятий чужого</div>
+    <div class="muted">доля дистракторов в пакетной зоне</div></div>
+</div>
+
+<p class="muted">
+  Действующие пороги:
+  {% if result.active.default %}умолчания кода
+  {% else %}решение #{{ result.active.decision_id }} от
+    {{ result.active.created_at[:10] }}{% endif %} —
+  сходство {{ "%.2f"|format(result.active.similarity_high) }}, отрыв
+  {{ "%.2f"|format(result.active.margin_min) }}.
+  Автоматическое подтверждение
+  {{ "прошло бы планку" if result.auto_confirm_allowed else "не включается" }};
+  оно требует отдельной приёмки в любом случае.
+</p>
+
+<h2>Развёртка по порогу</h2>
+<table>
+  <tr><th>порог</th><th>в пакетной зоне</th><th>верных</th><th>точность</th>
+      <th>нижняя граница</th><th>полнота</th><th>ложных чужих</th></tr>
+  {% for row in sweep %}
+  <tr{% if row.similarity_high == result.similarity_high %} class="current"{% endif %}>
+    {#- Отрыв идёт в ссылку вместе с порогом: строка развёртки посчитана при
+        отрыве из формы, и без него переход молча возвращал умолчание. -#}
+    <td><a href="{{ prefix }}/faces/lab?high={{ "%.2f"|format(row.similarity_high) }}&margin={{
+      "%.2f"|format(result.margin_min) }}{%
+      if person_id %}&person={{ person_id }}{% endif %}{%
+      if decade %}&decade={{ decade }}{% endif %}{%
+      if quality_bin %}&bin={{ quality_bin }}{% endif %}">{{
+      "%.2f"|format(row.similarity_high) }}</a></td>
+    <td>{{ row.batch }}</td>
+    <td>{{ row.correct }}</td>
+    <td>{% if row.precision is none %}—{% else %}{{
+      "%.1f%%"|format(row.precision * 100) }}{% endif %}</td>
+    <td>{{ "%.1f%%"|format(row.precision_low * 100) }}</td>
+    <td>{% if row.recall is none %}—{% else %}{{
+      "%.1f%%"|format(row.recall * 100) }}{% endif %}</td>
+    <td>{% if row.far is none %}—{% else %}{{ "%.1f%%"|format(row.far * 100) }}
+      {% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Одно число выбрать порог не позволяет: неизвестно, чем за него заплачено.
+  Строка показывает обе стороны сразу — сколько лиц попадает в пакетную зону и
+  сколько чужих попадает туда же.
+</p>
+
+<h2>Худшие ложные принятия ({{ result.false_accept|length }})</h2>
+<p class="muted">
+  Система назвала имя увереннее всего и ошиблась. Это самая дорогая ошибка: одна
+  кнопка припишет чужое лицо своему человеку.
+</p>
+<div class="faces">
+  {% for row in result.false_accept %}
+  <figure>
+    {% if row.crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ row.face_id }}" alt="" loading="lazy">
+    {% else %}<div class="empty">вырезки нет</div>{% endif %}
+    <figcaption>
+      <a href="{{ prefix }}/media/{{ row.media_id }}">кадр</a> ·
+      {{ row.year or "—" }} · {{ row.quality_bin }}<br>
+      {{ row.truth }} → <b>{{ row.predicted }}</b><br>
+      сходство {{ "%.3f"|format(row.similarity) }}, отрыв
+      {{ "%.3f"|format(row.margin) }}
+    </figcaption>
+  </figure>
+  {% else %}
+  <p class="muted">Ложных принятий при этих порогах нет.</p>
+  {% endfor %}
+</div>
+
+<h2>Худшие пропуски ({{ result.false_reject|length }})</h2>
+<p class="muted">
+  Свой человек узнан верно, но уверенности не хватило до пакетной зоны — эти
+  лица придётся подтверждать по одному. Это цена высокого порога, и она обязана
+  быть видна рядом с выигрышем от него.
+</p>
+<div class="faces">
+  {% for row in result.false_reject %}
+  <figure>
+    {% if row.crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ row.face_id }}" alt="" loading="lazy">
+    {% else %}<div class="empty">вырезки нет</div>{% endif %}
+    <figcaption>
+      <a href="{{ prefix }}/media/{{ row.media_id }}">кадр</a> ·
+      {{ row.year or "—" }} · {{ row.quality_bin }}<br>
+      {{ row.truth }}<br>
+      сходство {{ "%.3f"|format(row.similarity) }}, отрыв
+      {{ "%.3f"|format(row.margin) }}
+    </figcaption>
+  </figure>
+  {% else %}
+  <p class="muted">Пропусков при этих порогах нет.</p>
+  {% endfor %}
+</div>
+
+{% if result.pairs %}
+<h2>Опасные пары</h2>
+<table>
+  <tr><th>кто</th><th>принят за</th><th>случаев</th></tr>
+  {% for row in result.pairs %}
+  <tr><td>{{ row.truth }}</td><td>{{ row.predicted }}</td><td>{{ row.count }}</td></tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Общий порог на таких парах лжёт сильнее всего: родственники похожи именно так,
+  как средняя метрика не показывает.
+</p>
+{% endif %}
+
+<h2>Принять эти пороги</h2>
+<form method="post" action="{{ prefix }}/faces/lab/decide">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="high" value="{{ "%.4f"|format(result.similarity_high) }}">
+  <input type="hidden" name="margin" value="{{ "%.4f"|format(result.margin_min) }}">
+  <input type="text" name="note" size="50" placeholder="чем обосновано">
+  <button>Сделать действующими</button>
+</form>
+<p class="muted">
+  Решение записывается журналом вместе с метриками до и после, отпечатком
+  манифеста и объёмом выборки. Автоматическое подтверждение им не включается:
+  у него своя планка и своя приёмка.
+</p>
+{% endif %}
+
+{% if history %}
+<h2>История решений</h2>
+<table>
+  <tr><th>когда</th><th>порог</th><th>отрыв</th><th>точность до → после</th>
+      <th>выборка</th><th>обоснование</th></tr>
+  {% for row in history %}
+  <tr>
+    <td>{{ row.created_at[:19] | replace("T", " ") }}
+      {%- if row.active %} <span class="pill">действует</span>{% endif %}</td>
+    <td>{{ "%.2f"|format(row.similarity_high) }}</td>
+    <td>{{ "%.2f"|format(row.margin_min) }}</td>
+    <td>
+      {% if row.metrics_before.precision is none %}—{% else %}{{
+        "%.1f%%"|format(row.metrics_before.precision * 100) }}{% endif %} →
+      {% if row.metrics_after.precision is none %}—{% else %}{{
+        "%.1f%%"|format(row.metrics_after.precision * 100) }}{% endif %}
+    </td>
+    <td>{{ row.holdout }} / {{ row.distractors }}</td>
+    <td class="muted">{{ row.note or "" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

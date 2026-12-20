@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Кластеры лиц</h2>
+
+{% if not summary.clusters %}
+<p class="notice">
+  Кластеров нет. Это не ошибка интерфейса: группы строит отдельная команда, и
+  порог она берёт из отчёта, а не из статьи.
+</p>
+<pre>photoorg faces cluster --sweep
+photoorg faces cluster --eps &lt;выбранный по отчёту&gt;</pre>
+{% else %}
+
+<div class="tiles">
+  <div class="tile"><div class="value">{{ summary.clusters }}</div>
+    <div class="title">кластеров</div>
+    <div class="muted">eps {{ summary.eps }}, min_samples {{ summary.min_samples }}</div>
+  </div>
+  <div class="tile"><div class="value">{{ summary.clustered }}</div>
+    <div class="title">лиц в кластерах</div>
+    <div class="muted">из {{ summary.faces }} найденных</div>
+  </div>
+  <div class="tile"><div class="value">{{ summary.decided }}</div>
+    <div class="title">решено человеком</div>
+    <div class="muted">подтверждено или «нет в справочнике»</div>
+  </div>
+</div>
+
+{% if not manifest %}
+<p class="notice">
+  Проверочная выборка не зафиксирована — разметка кластеров отклоняется. Первая
+  же массовая разметка без замороженного манифеста втянет проверочные лица в
+  эталоны, и качество распознавания станет нечем измерить: второго незатронутого
+  набора взять неоткуда.
+</p>
+<pre>photoorg faces validation freeze</pre>
+{% endif %}
+
+<p class="muted">
+  <a href="{{ prefix }}/faces/probe">Поиск лица по образцу</a> — если нужный
+  человек уже известен в лицо, но неизвестно, где он на снимках.
+</p>
+
+<p class="muted">
+  Кластер — предположение о том, что лица принадлежат одному человеку. Именем
+  оно становится только после подтверждения: одна кнопка на просмотренную сетку,
+  а не автоматическое решение.
+  {% if undecided %}
+  Показаны кластеры, в которых решено не всё —
+  <a href="{{ prefix }}/faces/clusters?all=1">показать все</a>.
+  {% else %}
+  Показаны все кластеры, включая разобранные —
+  <a href="{{ prefix }}/faces/clusters">только неразобранные</a>.
+  {% endif %}
+</p>
+
+<div class="grid">
+  {% for row in clusters %}
+  <a class="cell" href="{{ prefix }}/faces/cluster/{{ row.id }}">
+    {# Вырезка медоида исчезает вместе с подтверждением — это и есть правило
+       раздела 2.5, а не поломка. Обложкой тогда становится кадр целиком: он
+       уже лежит в кэше миниатюр, новой копии биометрии не создаёт и позволяет
+       узнать разобранный кластер в лицо. #}
+    {% if row.medoid_crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ row.medoid_face_id }}" alt="" loading="lazy">
+    {% elif row.medoid_thumb_key %}
+    <img src="{{ prefix }}/thumb/{{ row.medoid_media_id }}" alt="" loading="lazy">
+    {% else %}
+    <div class="empty">вырезка не сохранена</div>
+    {% endif %}
+    <span>{{ row.size }} лиц{% if row.decided %}, решено {{ row.decided }}{% endif %}</span>
+    <span>
+      {%- if row.people_inside > 1 %}смешанный: {{ row.people_inside }} человека
+      {%- elif row.likely_name %}похоже на {{ row.likely_name }}
+      {%- elif row.split_from %}отделён вручную
+      {%- else %}человек не назван{% endif -%}
+    </span>
+  </a>
+  {% endfor %}
+</div>
+
+{% if offset or has_next %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/faces/clusters?offset={{ [0, offset - limit] | max }}{% if not undecided %}&amp;all=1{% endif %}">← предыдущие</a>
+  {% endif %}
+  {% if has_next %}
+  <a href="{{ prefix }}/faces/clusters?offset={{ offset + limit }}{% if not undecided %}&amp;all=1{% endif %}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endif %}
+{% endblock %}

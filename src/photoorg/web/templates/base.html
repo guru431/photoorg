@@ -1,0 +1,148 @@
+{% macro nav_link(href, label, active=false) -%}
+<a class="nav-link{% if active %} is-active{% endif %}" href="{{ href }}"
+   {% if active %}aria-current="page"{% endif %}>{{ label }}</a>
+{%- endmacro %}
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- same-origin, не no-referrer: последний заставлял Firefox слать Origin: null
+     на отправке формы, и запись отбивалась 403. См. web/security.py. -->
+<meta name="referrer" content="same-origin">
+<title>{{ title }} — photoorg</title>
+<link rel="icon" type="image/svg+xml" href="{{ favicon }}">
+<link rel="stylesheet" href="{{ root }}/static/app.css">
+{% block head %}{% endblock %}
+</head><body>
+<a class="skip-link" href="#main-content">К содержанию</a>
+
+<header class="topbar">
+  <a class="brand" href="{{ prefix }}/" aria-label="photoorg — сводка">
+    <span class="brand-mark" aria-hidden="true"><span></span></span>
+    <span>
+      <strong class="brand-name">photoorg</strong>
+      <small>личный фотоархив</small>
+    </span>
+  </a>
+
+  <div class="archive-context">
+    <span class="context-label">Архив</span>
+    {% if archives|length > 1 %}
+    <nav class="archives" aria-label="Выбор архива">
+      {% for item in archives %}
+      <a class="archive{% if item.id == archive_id %} current{% endif %}"
+         href="{{ root }}/a/{{ item.id }}/"
+         {% if item.id == archive_id %}aria-current="true"{% endif %}
+         {% if item.scratch %}title="временный архив: индекс живёт до scratch close"
+         {% endif %}>{{ item.title }}{% if item.scratch %} ⏳{% endif %}</a>
+      {% endfor %}
+    </nav>
+    {% else %}
+      {% for item in archives %}
+        {% if item.id == archive_id %}<span class="current-archive">{{ item.title }}</span>{% endif %}
+      {% endfor %}
+    {% endif %}
+  </div>
+
+  <form class="global-search" method="post" action="{{ prefix }}/search" role="search">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label class="sr-only" for="global-search">Поиск по архиву: файл, папка,
+      человек, место, тег или год</label>
+    <input id="global-search" type="search" name="q"
+           placeholder="Файл, папка, человек, место, год"
+           value="{{ search_value }}">
+    <button type="submit">Найти</button>
+  </form>
+</header>
+
+<div class="app-layout">
+  <aside class="sidebar">
+    <nav class="section-nav" aria-label="Разделы фотоархива">
+      <div class="nav-section nav-section--home">
+        <div class="nav-heading"><span aria-hidden="true">●</span> Главное</div>
+        {{ nav_link(prefix ~ "/", "Сводка",
+                    current_path == "/" or current_path == prefix or current_path == prefix ~ "/") }}
+        {{ nav_link(prefix ~ "/next", "Что делать дальше",
+                    current_path == prefix ~ "/next") }}
+        {{ nav_link(prefix ~ "/session", "Сессия разметки",
+                    current_path == prefix ~ "/session") }}
+      </div>
+
+      <div class="nav-section nav-section--browse">
+        <div class="nav-heading"><span aria-hidden="true">▦</span> Смотреть</div>
+        {{ nav_link(prefix ~ "/timeline", "Лента",
+                    current_path == prefix ~ "/timeline" or (prefix ~ "/day/") in current_path) }}
+        {{ nav_link(prefix ~ "/gallery", "Галерея",
+                    current_path == prefix ~ "/gallery" or (prefix ~ "/media/") in current_path
+                    or current_path == prefix ~ "/search") }}
+        {{ nav_link(prefix ~ "/events", "События",
+                    current_path == prefix ~ "/events" or (prefix ~ "/event/") in current_path) }}
+        {{ nav_link(prefix ~ "/curated", "Курируемые события",
+                    (prefix ~ "/curated") in current_path) }}
+        {{ nav_link(prefix ~ "/calendar", "Календарь",
+                    current_path == prefix ~ "/calendar") }}
+        {{ nav_link(prefix ~ "/significance", "Значимость",
+                    current_path == prefix ~ "/significance") }}
+        {{ nav_link(prefix ~ "/stories", "Истории",
+                    current_path == prefix ~ "/stories" or (prefix ~ "/story/") in current_path) }}
+        {{ nav_link(prefix ~ "/tags", "Теги", current_path == prefix ~ "/tags") }}
+      </div>
+
+      <div class="nav-section nav-section--people">
+        <div class="nav-heading"><span aria-hidden="true">◉</span> Люди</div>
+        {{ nav_link(root ~ "/people", "Справочник",
+                    current_path == root ~ "/people"
+                    or "/privacy/person/" in current_path) }}
+        {{ nav_link(prefix ~ "/faces/queue", "Очередь лиц",
+                    current_path == prefix ~ "/faces/queue" or current_path == prefix ~ "/faces/probe"
+                    or (prefix ~ "/faces/similar/") in current_path) }}
+        {{ nav_link(prefix ~ "/faces/active", "Очередь по пользе",
+                    current_path == prefix ~ "/faces/active") }}
+        {{ nav_link(prefix ~ "/faces/clusters", "Кластеры",
+                    (prefix ~ "/faces/cluster") in current_path) }}
+        {{ nav_link(prefix ~ "/faces/lab", "Качество моделей",
+                    current_path == prefix ~ "/faces/lab") }}
+        {{ nav_link(prefix ~ "/together", "Кто был вместе",
+                    (prefix ~ "/together") in current_path) }}
+      </div>
+
+      <div class="nav-section nav-section--places">
+        <div class="nav-heading"><span aria-hidden="true">◆</span> Места</div>
+        {{ nav_link(prefix ~ "/map", "Карта", current_path == prefix ~ "/map") }}
+        {{ nav_link(prefix ~ "/trip", "Поездка",
+                    current_path == prefix ~ "/trip") }}
+        {{ nav_link(prefix ~ "/places", "Мои места",
+                    current_path == prefix ~ "/places" or (prefix ~ "/place/") in current_path) }}
+        {{ nav_link(prefix ~ "/geo/candidates", "Координаты",
+                    current_path == prefix ~ "/geo/candidates" or (prefix ~ "/geo/group") in current_path) }}
+      </div>
+
+      <div class="nav-section nav-section--organize">
+        <div class="nav-heading"><span aria-hidden="true">✓</span> Навести порядок</div>
+        {{ nav_link(prefix ~ "/blur", "Резкость", current_path == prefix ~ "/blur") }}
+        {{ nav_link(prefix ~ "/dups", "Копии",
+                    current_path == prefix ~ "/dups" or (prefix ~ "/dups/") in current_path) }}
+        {% if archives|length > 1 %}
+        {{ nav_link(root ~ "/copies", "Копии архивов", current_path == root ~ "/copies") }}
+        {% endif %}
+        {{ nav_link(prefix ~ "/exif", "Запись EXIF", current_path == prefix ~ "/exif") }}
+        {{ nav_link(prefix ~ "/trash", "Корзина", current_path == prefix ~ "/trash") }}
+      </div>
+
+      <div class="nav-section nav-section--system">
+        <div class="nav-heading"><span aria-hidden="true">⚙</span> Система</div>
+        {{ nav_link(prefix ~ "/health", "Здоровье", current_path == prefix ~ "/health") }}
+        {{ nav_link(prefix ~ "/deps", "Зависимости", current_path == prefix ~ "/deps") }}
+        {{ nav_link(prefix ~ "/errors", "Ошибки", current_path == prefix ~ "/errors") }}
+        {{ nav_link(prefix ~ "/history", "История решений", current_path == prefix ~ "/history") }}
+      </div>
+    </nav>
+  </aside>
+
+  <main id="main-content" tabindex="-1">
+    <h1 class="sr-only">{{ title }}</h1>
+    {% block main %}{% endblock %}
+  </main>
+</div>
+{% block scripts %}{% endblock %}
+</body></html>

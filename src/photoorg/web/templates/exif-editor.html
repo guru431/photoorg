@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Редактор EXIF — {{ media | length }} кадров</h2>
+
+<p class="muted">
+  Заполненные поля будут записаны, пустые не трогаются. Список тегов закрыт:
+  приложению разрешено писать только то, что здесь перечислено, — форма,
+  умеющая назвать произвольный тег, портит архив одной опечаткой.
+</p>
+
+<p class="notice">
+  Следующий шаг — не запись, а сравнение: страница покажет, что в этих файлах
+  стоит сейчас и что станет. Записать можно будет оттуда.
+</p>
+
+<form method="post" action="{{ prefix }}/exif/plan">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  <input type="hidden" name="values" value="1">
+  <input type="hidden" name="origin" value="{{ origin }}">
+  {% for value in media %}
+  <input type="hidden" name="media" value="{{ value }}">
+  {% endfor %}
+  <table>
+    {% for name, title in tags %}
+    <tr>
+      <td><label for="tag-{{ name }}">{{ title }}</label></td>
+      <td><code>{{ name }}</code></td>
+      <td><input type="text" id="tag-{{ name }}" name="tag_{{ name }}"
+                 {% if name in ("DateTimeOriginal", "CreateDate") %}
+                 placeholder="2020:05:01 10:00:00"{% endif %}></td>
+    </tr>
+    {% endfor %}
+  </table>
+  <button>Сравнить с тем, что в файлах</button>
+</form>
+{% endblock %}

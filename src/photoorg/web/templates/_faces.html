@@ -1,0 +1,77 @@
+{# Лица: вырезка, подпись и решения по ней.
+
+   Вырезка может отсутствовать по двум разным причинам: её удалили после
+   подтверждения лица вместе с остальной биометрией — или она не записалась при
+   детекции. Отличить их по одному `crop_key` нельзя, и прежний текст «удалена
+   после подтверждения» это утверждал: 2026-08-07 так были подписаны 20 лиц, по
+   которым не было ни одного решения человека. Поэтому здесь называется факт —
+   вырезки нет, — а обе возможные причины стоят подсказкой.
+
+   Вместо пустого места показывается миниатюра кадра целиком: она уже лежит в
+   кэше, новой копии биометрии не создаёт, а сетка подтверждённых лиц иначе
+   состоит из серых прямоугольников — ровно там, где работа сделана. #}
+
+{% macro picture(prefix, item) %}
+{%- if item.crop_key %}
+<img src="{{ prefix }}/facecrop/{{ item.face_id }}" alt="" loading="lazy">
+{%- elif item.get("thumb_key") %}
+<img src="{{ prefix }}/thumb/{{ item.media_id }}" alt="" loading="lazy"
+     title="Кадр целиком: вырезки нет — удалена после подтверждения лица либо не записалась при детекции">
+{%- else %}
+<div class="empty" title="Удалена после подтверждения лица либо не записалась при детекции — по одному признаку это неразличимо">вырезки нет</div>
+{%- endif %}
+{% endmacro %}
+
+{# Одна карточка лица. Сходство показывается всегда и всегда как число. #}
+{% macro figure(prefix, csrf, item, checkbox=false) %}
+<figure>
+  <a href="{{ prefix }}/media/{{ item.media_id }}">{{ picture(prefix, item) }}</a>
+  {# `get`, а не точка: у эталона нет ни сходства, ни отрыва, и отсутствующий
+     ключ обязан давать «—», а не падение шаблона на форматировании. #}
+  <figcaption>
+    сходство {{ "%.2f" | format(item.get("similarity"))
+                if item.get("similarity") is not none else "—" }} ·
+    {{ item.get("quality_bin") or "?" }}
+    {%- if item.get("margin") is not none %} · отрыв
+    {{ "%+.2f" | format(item.get("margin")) }}{% endif %} ·
+    <a href="{{ prefix }}/faces/similar/{{ item.face_id }}">похожие</a>
+  </figcaption>
+  {%- if checkbox %}
+  <label><input type="checkbox" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}" checked>
+    подтвердить</label>
+  {%- else %}
+  <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
+    <button name="action" value="not-in-directory"
+            title="этого человека нет в справочнике">нет в справочнике</button>
+  </form>
+  {%- endif %}
+</figure>
+{% endmacro %}
+
+{# Сетка предположений: по каждому лицу три ответа, и ни одного по умолчанию. #}
+{% macro decisions(prefix, csrf, items, person_id) %}
+{% if not items %}
+<p class="muted">Пусто.</p>
+{% else %}
+<div class="faces">
+  {% for item in items %}
+  <figure>
+    <a href="{{ prefix }}/media/{{ item.media_id }}">{{ picture(prefix, item) }}</a>
+    <figcaption>сходство {{ "%.2f" | format(item.get("similarity"))
+                            if item.get("similarity") is not none else "—" }} ·
+      {{ item.get("quality_bin") or "?" }}</figcaption>
+    <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
+      <input type="hidden" name="person" value="{{ person_id }}">
+      <button name="action" value="confirm">да</button>
+      <button name="action" value="reject">нет</button>
+      <button name="action" value="not-in-directory">чужой</button>
+    </form>
+  </figure>
+  {% endfor %}
+</div>
+{% endif %}
+{% endmacro %}

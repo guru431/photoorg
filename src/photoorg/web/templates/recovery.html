@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Восстановление разметки</h2>
+{% if result %}
+<p>Перенесено решений: {{ result.total }}. Пропущено: {{ result.skipped.values() | sum }}.</p>
+{% if result.ambiguous %}
+<ul>{% for row in result.ambiguous %}<li>{{ row.person or row.status }} — {{ row.why }}</li>{% endfor %}</ul>
+{% endif %}
+<p><a href="{{ prefix }}/recovery">Открыть пакет снова</a></p>
+{% elif plan %}
+<p><code>{{ target }}</code></p>
+<p>Новых однозначных записей о людях и лицах:
+  {{ plan.new.get('person', 0) + plan.new.get('assignment', 0) }}.
+  Требуют выбора копии: {{ groups | length }}. Конфликтов: {{ conflicts }}.</p>
+{% if conflicts %}
+<p class="notice">Разберите конфликтующие записи, прежде чем применить пакет.</p>
+<ul>{% for row in plan.conflict %}<li>{{ row.person or row.name or row.kind }} — {{ row.existing }}</li>{% endfor %}</ul>
+{% endif %}
+<form method="post" action="{{ prefix }}/recovery">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="digest" value="{{ digest }}">
+  <input type="hidden" name="signature" value="{{ signature }}">
+  {% for row in groups %}
+  <fieldset>
+    <legend>{{ row.person or row.status }} · {{ row.sha256[:12] }} · {{ row.geom_key }}</legend>
+    {% for copy in row.copies %}
+    <figure>
+      <a href="{{ prefix }}/media/{{ copy.id }}"><img src="{{ prefix }}/thumb/{{ copy.id }}"
+        alt="Кадр {{ copy.id }}" width="144" loading="lazy"></a>
+      <figcaption><b>{{ copy.rel_path }}</b>
+      {% if copy.decisions %}<ul>{% for decision in copy.decisions %}
+        <li>{{ decision.name or "—" }} · {{ decision.status }} · {{ decision.geom_key }}</li>
+      {% endfor %}</ul>{% else %}<p>Ручных решений о лицах нет.</p>{% endif %}</figcaption>
+    </figure>
+    {% endfor %}
+    <label>Перенести решение на
+      <select name="copies">
+        <option value="">Пропустить</option>
+        {% for copy in row.copies %}<option value="{{ row.choice }}:{{ copy.id }}">{{ copy.rel_path }}</option>{% endfor %}
+      </select>
+    </label>
+  </fieldset>
+  {% endfor %}
+  {% if not conflicts %}<button>Применить однозначные и выбранные решения</button>{% endif %}
+</form>
+{% else %}
+<p>Положите пакет разметки в <code>{{ target }}</code> и обновите страницу.</p>
+{% endif %}
+{% endblock %}

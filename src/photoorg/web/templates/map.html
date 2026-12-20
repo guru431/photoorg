@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ root }}/static/vendor-leaflet.css">
+{% endblock %}
+{% block main %}
+<h2>Карта</h2>
+
+{% if not bounds %}
+<p class="notice">
+  Ни у одной фотографии архива нет координат — показывать на карте нечего.
+  Координаты берутся из EXIF при индексации и предлагаются по трекам:
+  <a href="{{ prefix }}/geo/candidates">кандидаты по съёмкам</a>.
+</p>
+{% else %}
+
+<p class="muted">{{ bounds.n }} фотографий с координатами.</p>
+
+{# Происхождение подложки печатается рядом с картой: «карта работает» и
+   «просмотр этой области ушёл наружу» выглядят на экране одинаково. #}
+<p class="notice">
+  <b>Подложка:</b>
+  {%- if tiles == "none" %}
+  выключена (<code>[map].tiles = "none"</code>) — точки лежат на пустом фоне, и
+  приложение не делает ни одного исходящего соединения.
+  {%- elif tiles == "pack" %}
+  только локальный пакет ({{ pack_tiles }} тайлов, зумы
+  {{ pack_zooms | join(", ") if pack_zooms else "—" }}). Сетевого источника нет
+  вовсе: области, которых в пакете нет, останутся пустыми, и это осознанная
+  цена — ни один просмотр не уходит наружу.
+  {%- else %}
+  {%- if pack_tiles %}сперва локальный пакет ({{ pack_tiles }} тайлов), при
+  промахе — кэш, и лишь потом сервер тайлов.
+  {%- else %}кэш, при промахе — сервер тайлов.{% endif %}
+  Каждая <b>впервые</b> открытая область становится известна серверу тайлов;
+  повторный просмотр берётся из кэша и наружу не уходит.
+  {%- endif %}
+  {%- if pack_problem %}
+  <br><b>Пакет не открылся:</b> {{ pack_problem }}
+  {%- elif pack_configured and not pack_tiles %}
+  <br>Пакет задан в конфигурации, но пуст. Собрать:
+  <code>photoorg map pack build</code>.
+  {%- endif %}
+</p>
+
+<form id="map-search" class="map-search" method="post" action="{{ prefix }}/map/search">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="search" name="q" autocomplete="off"
+         placeholder="Москва · Moskva · своё место · 55.75, 37.61 · 55°45'N 37°36'E">
+  <button type="submit">Найти место</button>
+</form>
+<ul id="map-results" class="map-results" hidden></ul>
+
+<div id="map"
+     data-points="{{ prefix }}/map/points"
+     data-search="{{ prefix }}/map/search"
+     data-media="{{ prefix }}/media"
+     data-thumb="{{ prefix }}/thumb"
+     data-gallery="{{ prefix }}/gallery"
+     data-filters="{{ filters }}"
+     data-tiles="{{ tiles }}"
+     data-tile-url="{{ root }}/tiles/{z}/{x}/{y}.png"
+     data-south="{{ bounds.south }}" data-west="{{ bounds.west }}"
+     data-north="{{ bounds.north }}" data-east="{{ bounds.east }}"
+     data-max-features="{{ max_features }}"></div>
+
+<p class="muted">
+  Нажатие по карте показывает координату точки — её можно вписать в форму
+  «поставить координату» на карточке кадра или в галерее.
+  <b>Shift + протянуть</b> выделяет прямоугольник и открывает кадры этой области.
+  <span id="map-picked" class="picked" hidden></span>
+</p>
+<p id="map-chosen" hidden></p>
+
+<p class="muted" id="map-status">
+  Кружок — клетка сетки, а не одна фотография: число внутри показывает, сколько
+  снимков в неё попало. На каждом масштабе группировка своя, поэтому «весь мир»
+  и «один двор» стоят одинаково. Клетка из одного снимка открывает его карточку.
+</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if bounds %}
+<script src="{{ root }}/static/vendor-leaflet.js"></script>
+<script src="{{ root }}/static/map.js"></script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,50 @@
+{# Обмен постоянного токена на сессию — телом запроса, а не адресной строкой.
+
+   Страница намеренно самостоятельная, а не наследник base.html. Во-первых, у
+   неё нет сессии, а шапка перечисляет архивы рабочего пространства — их имена
+   не должны быть видны до входа. Во-вторых, `/static/app.css` закрыт тем же
+   рубежом, что и всё остальное, поэтому стиля отсюда всё равно не забрать:
+   несколько строк в `<style>` честнее ссылки, которая заведомо не загрузится
+   (`style-src 'self' 'unsafe-inline'` это разрешает, `script-src` — нет, и
+   скриптов здесь нет ни одного). #}
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>Вход — photoorg</title>
+<link rel="icon" type="image/svg+xml" href="{{ favicon }}">
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0; padding: 3rem 1rem;
+         display: flex; justify-content: center; }
+  main { max-width: 32rem; width: 100%; }
+  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  p { color: #555; margin: 0 0 1.25rem; }
+  input, button { font: inherit; padding: .5rem .75rem; box-sizing: border-box; }
+  input { width: 100%; margin-bottom: .75rem; }
+</style>
+</head><body>
+<main>
+  <h1>photoorg</h1>
+  {% if password %}
+  <p>Введите пароль интерфейса. Он уходит телом запроса и в журнал обращений
+     прокси не попадает; дальше неделю работает cookie, продлеваясь на каждом
+     заходе.</p>
+  {% else %}
+  <p>Нужен сессионный токен — тот, что печатает <code>photoorg serve</code>
+     либо задан в <code>[web].token</code>. Он уходит телом запроса и в журнал
+     обращений прокси не попадает.</p>
+  {% endif %}
+  <form method="post" action="{{ action }}">
+    <label for="token">{{ "Пароль" if password else "Токен" }}</label>
+    {# `autocomplete="current-password"`, а не «off»: менеджер паролей — это то,
+       что делает вход по памяти работающим на телефоне. Прежнее «off» стояло при
+       токене на 43 случайных символа, который сохранять было и незачем, и
+       некуда. #}
+    <input id="token" name="{{ field }}" type="password"
+           autocomplete="{{ 'current-password' if password else 'off' }}"
+           autofocus required>
+    <button type="submit">Войти</button>
+  </form>
+</main>
+</body></html>

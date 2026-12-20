@@ -1,0 +1,313 @@
+{# Карточка кадра: всё, что известно о файле, и всё, что с ним можно сделать.
+
+   Догадка здесь не имеет права выглядеть как факт (раздел 2.4 PLAN.md), поэтому
+   у координаты указан источник, у привязки к месту — ещё и статус, а
+   подтверждённое имя человека набрано жирным против курсива предположения. #}
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% import "_actions.html" as act %}
+{% import "_faces.html" as fc %}
+{% block main %}
+<div class="card">
+<div>
+  {%- if item.cache_key and item.preview_state == "done" %}
+  <img src="{{ prefix }}/preview/{{ item.id }}" alt="">
+  {%- elif item.cache_key %}
+  <img src="{{ prefix }}/thumb/{{ item.id }}" alt="">
+  {%- else %}
+  <div class="notice">Производных изображений ещё нет — запустите
+    <code>photoorg thumbnails build</code>.</div>
+  {%- endif %}
+  {# Превью — 1024 px по длинной стороне. Пока других ссылок не было, решение
+     «резкий кадр или нет» приходилось принимать по уменьшенной копии. #}
+  <p class="muted">
+    <a href="{{ prefix }}/full/{{ item.id }}">во весь размер</a> ·
+    <a href="{{ prefix }}/full/{{ item.id }}?download=1">скачать оригинал</a>
+  </p>
+</div>
+<div>
+
+{% set effective = (item.effective_at or "")[:19] %}
+<h2>{{ item.rel_path.rsplit("\\", 1)[-1] }}</h2>
+<p>Действующая дата: <b>{{ effective | replace("T", " ") }}</b>
+  <span class="muted">({{ item.date_source or "metadata" }})</span></p>
+
+<form method="post" action="{{ prefix }}/media/{{ item.id }}/date">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="value" placeholder="2020-05-01 10:00:00">
+  <input type="text" name="reason" placeholder="причина">
+  <button>Заменить дату</button>
+</form>
+<form method="post" action="{{ prefix }}/media/{{ item.id }}/date">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="offset" placeholder="-2:00:00" style="min-width:120px">
+  <button>Сдвинуть дату файла</button>
+</form>
+
+{% if overrides %}
+<p class="muted">Коррекций действует:
+  {%- for row in overrides %} #{{ row.id }}
+  {{- " сдвиг" if row.kind == "shift" else " замена" }}
+  {{- " (папка)" if row.scope_type == "folder" }}
+  {{- "," if not loop.last }}{% endfor %}</p>
+{% endif %}
+
+<h2>Теги</h2>
+<p>
+  {%- if tags %}{% for tag in tags %}<a class="tag"
+    href="{{ prefix }}/gallery?tag={{ tag | urlencode }}">{{ tag }}</a>{% endfor %}
+  {%- else %}<span class="muted">нет</span>{% endif -%}
+</p>
+<form method="post" action="{{ prefix }}/media/{{ item.id }}/tag">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="tag" placeholder="тег" required>
+  <button name="action" value="add">Добавить</button>
+  <button name="action" value="remove">Убрать</button>
+</form>
+
+<h2>Местоположение</h2>
+{% if location %}
+{%- if gps_zone %}
+{# Предупреждение, а не подмена: на карточке координата остаётся точной —
+   человек смотрит собственный архив. Скрывает её выгрузка, и знать об этом
+   он должен здесь, а не когда файл уже ушёл. #}
+<p class="notice">
+  Точка внутри чувствительной геозоны «{{ gps_zone.name }}»:
+  {% if gps_zone.policy == "hide" %}координата не попадёт в выгрузки и истории
+  вовсе{% elif gps_zone.policy == "coarsen" %}координата уйдёт в выгрузки
+  огрублённой сильнее общего правила{% else %}зона отмечена как не требующая
+  защиты, координата уйдёт по общему правилу{% endif %}. Оригинальный EXIF
+  зоной не меняется.
+</p>
+{%- endif %}
+<table>
+  {{ ui.field("Координаты", "%.6f, %.6f" | format(location.latitude,
+                                                  location.longitude)) }}
+  {{ ui.field("Происхождение", geo_sources.get(location.source, location.source)) }}
+  {{ ui.field("Признаки", location.legacy_signals) }}
+  {%- if location.altitude is not none %}
+  {{ ui.field("Высота", "%.0f м" | format(location.altitude)) }}
+  {%- elif location.altitude_suspect %}
+  {{ ui.field("Высота", "не импортирована: недостоверна") }}
+  {%- endif %}
+  {%- if location.accuracy_m is not none %}
+  {{ ui.field("Точность", "%.0f м" | format(location.accuracy_m)) }}
+  {%- endif %}
+  {{ ui.field("Время GPS (UTC)", location.gps_datetime) }}
+  {{ ui.field("Место", place_title) }}
+  {{ ui.field("Ближайший населённый пункт",
+              [location.city, location.region, location.country]
+              | select | join(", ")) }}
+</table>
+{% else %}
+<p class="muted">Координаты нет.</p>
+{% endif %}
+
+{# Форма показывается и у кадра с координатой: замена — законное действие, но
+   она требует снять отметку «только без координат». Умолчание бережёт то, что
+   записала камера: GPS из EXIF точнее человека, ткнувшего в карту. #}
+{% set heading = "Заменить координату" if location else "Поставить координату" %}
+<h3>{{ heading }}</h3>
+<form method="post" action="{{ prefix }}/geo/place-media">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="media" value="{{ item.id }}">
+  <input type="text" name="lat" placeholder="широта" required>
+  <input type="text" name="lon" placeholder="долгота" required>
+  <input type="text" name="radius" placeholder="радиус, м (500)">
+  <label><input type="checkbox" name="only_without" value="1"
+                {{- " checked" if not location }}> только без координат</label>
+  <button>{{ heading }}</button>
+  <p class="muted">
+    {%- if location %}У кадра уже есть координата. Чтобы заменить её, снимите
+    отметку «только без координат» — иначе кадр будет пропущен.
+    {%- else %}Пару чисел удобно взять с карты: нажатие по ней показывает
+    координату точки.{% endif -%}
+  </p>
+</form>
+
+{% if faces %}
+<h2>Лица</h2>
+<div class="faces">
+  {% for row in faces %}
+  <figure>
+    {{ fc.picture(prefix, row) }}
+    <figcaption>
+      {%- if row.status == "confirmed" and row.confirmed_name %}
+      <b>{{ row.confirmed_name }}</b> — подтверждено
+      {%- elif row.status == "not-in-directory" %}нет в справочнике
+      {%- elif row.suggested_name and row.zone != "unknown" %}
+      возможно {{ row.suggested_name }}, сходство
+      {{ "%.2f" | format(row.similarity) }} — <i>предположение</i>
+      {%- else %}не опознано{% endif -%}
+    </figcaption>
+    {%- if row.suggested_name and row.zone != "unknown"
+           and row.status not in ("confirmed", "not-in-directory") %}
+    <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
+      <input type="hidden" name="person" value="{{ row.suggested_id }}">
+      <button name="action" value="confirm">да</button>
+      <button name="action" value="reject">нет</button>
+    </form>
+    {%- elif row.status is none and people %}
+    <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
+      <select name="person">
+        {%- for person in people %}
+        <option value="{{ person.id }}">{{ person.name }}</option>
+        {%- endfor %}
+      </select>
+      <button name="action" value="confirm">это он</button>
+    </form>
+    {%- endif %}
+  </figure>
+  {% endfor %}
+</div>
+<p class="muted">Подтверждённое имя набрано жирным, предположение — курсивом.
+  Это не одно и то же.</p>
+{% endif %}
+
+{% if quality %}
+{# `get`, а не точка: уточнение по лицам добавляет ключи, которых у кадра без
+   лиц нет вовсе, а отсутствующий ключ в Jinja отличается от `None` и до
+   форматирования доходит. #}
+{% set face = quality.get("face_aware") or {} %}
+<h2>Резкость</h2>
+<table>
+  {%- if quality.get("score") is not none %}
+  {{ ui.field("Сводная оценка", "%+.2f" | format(quality.score)) }}
+  {%- else %}{{ ui.field("Сводная оценка", "не посчитана") }}{% endif %}
+  {# Оценка кадра показывается только когда уточнение по лицам состоялось:
+     иначе «оценка кадра» и «сводная оценка» — одно число в двух строках. #}
+  {%- if quality.get("frame_score") is not none %}
+  {{ ui.field("Оценка кадра без лиц", "%+.2f" | format(quality.frame_score)) }}
+  {%- endif %}
+  {%- if face.get("face_bg_ratio") is not none %}
+  {{ ui.field("Резкость лица к фону", "%.2f" | format(face.face_bg_ratio)) }}
+  {%- endif %}
+  {{ ui.field("Повторное размытие", "%.3f" | format(quality.reblur_ratio)) }}
+  {{ ui.field("Энергия градиента", "%.0f" | format(quality.tenengrad)) }}
+  {{ ui.field("Дисперсия лапласиана", "%.1f" | format(quality.laplacian_var)) }}
+  {{ ui.field("Доля резких блоков", "%.2f" | format(quality.sharp_blocks)) }}
+  {{ ui.field("Доля информативных блоков", "%.2f" | format(quality.informative)) }}
+  {%- if quality.get("detail_ratio") is not none %}
+  {{ ui.field("Отношение масштабов", "%.1f" | format(quality.detail_ratio)) }}
+  {%- endif %}
+  {{ ui.field("Оценка качества JPEG", quality.get("jpeg_quality")) }}
+  {{ ui.field("Пиксели анализа", quality.get("analysis_side")) }}
+  {{ ui.field("Источник пикселей", quality.get("source")) }}
+</table>
+<p class="muted">Оценка относительная: она упорядочивает кадры внутри набора, но
+  не объявляет кадр размытым.</p>
+{% endif %}
+
+{% if series %}
+<h2>Серия из {{ series.member_count }} кадров</h2>
+<p><a href="{{ prefix }}/compare?series={{ series.id }}">Сравнить кадры серии</a>
+  — общий зум и просмотр flipbook: глаз ловит различие почти одинаковых кадров
+  по движению, а не по соседству.</p>
+<p class="muted">Лучший кадр
+  {{ "выбран автоматически по сводной оценке" if series.best_source == "score"
+     else "выбран вручную" }}. Серия — это кадры одной съёмки, снятые подряд;
+  удалять их скопом нельзя.</p>
+<div class="series">
+  {% for member in series.members %}
+  {% set best = member.media_id == series.best_media_id %}
+  <div>
+    <a href="{{ prefix }}/media/{{ member.media_id }}">
+      {%- if member.cache_key %}
+      <img src="{{ prefix }}/thumb/{{ member.media_id }}" alt="" loading="lazy"
+           class="{{ 'best' if best }}">
+      {%- else %}<div class="empty">нет</div>{% endif -%}
+    </a>
+    <div class="muted">{{ "%+.2f" | format(member.score)
+                          if member.score is not none else "—" }}</div>
+    {%- if not best %}
+    <form method="post" action="{{ prefix }}/series/best" style="margin:2px 0">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="series" value="{{ series.id }}">
+      <input type="hidden" name="media" value="{{ member.media_id }}">
+      <button>сделать лучшим</button>
+    </form>
+    {%- endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<h2>Метаданные</h2>
+<table>
+  {{ ui.field("Путь", item.rel_path) }}
+  {{ ui.field("Размер", "%.2f МБ" | format((item.size or 0) / 1048576)) }}
+  {{ ui.field("Кадр", (item.width or "?") ~ "×" ~ (item.height or "?")) }}
+  {{ ui.field("Камера", [item.camera_make, item.camera_model]
+              | select | join(" ")) }}
+  {{ ui.field("Объектив", item.lens) }}
+  {{ ui.field("ISO", item.iso) }}
+  {{ ui.field("Выдержка", item.exposure_time) }}
+  {{ ui.field("Диафрагма", "f/" ~ item.f_number if item.f_number else none) }}
+  {{ ui.field("Фокусное", item.focal_length ~ " мм"
+              if item.focal_length else none) }}
+  {{ ui.field("Ориентация", item.orientation) }}
+  {{ ui.field("Цветовой режим", item.color_mode) }}
+  {{ ui.field("Дата EXIF", (item.datetime_original or "нет") ~ " (" ~
+              (item.datetime_source or "—") ~ ", " ~
+              (item.datetime_confidence or "—") ~ ")") }}
+  {{ ui.field("Координаты", "есть" if item.gps_latitude is not none else "нет") }}
+  {{ ui.field("Контрольная сумма", (item.content_hash or "")[:16] or none) }}
+</table>
+
+{% if duplicates %}
+<h2>Дубликаты</h2>
+<table>
+  {% for row in duplicates %}
+  <tr>
+    <td><a href="{{ prefix }}/media/{{ row.media_id }}">{{ row.rel_path }}</a></td>
+    <td class="muted">{{ "точный" if row.kind == "exact"
+                         else "близкий, " ~ row.distance ~ " бит" }},
+      {{ row.group_class }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Откуда это известно</h2>
+<p class="muted">
+  Звенья идут по порядку конвейера: исходный EXIF → коррекция даты → действующая
+  дата → координата → люди → резкость → значимость. У каждого написано, факт это,
+  предположение или решение человека, каким прогоном посчитано и что станет
+  устаревшим, если звено изменить. В ленте: фактов {{ trace_counts.fact }},
+  предположений {{ trace_counts.assumption }}, решений человека
+  {{ trace_counts.decision }}, не считалось {{ trace_counts.absent }}.
+</p>
+<ol class="trace">
+  {% for link in trace %}
+  <li class="trace-{{ link.kind }}">
+    <div class="trace-head">
+      <b>{{ link.title }}</b>
+      <span class="pill">{{ trace_kinds[link.kind] }}</span>
+      {%- if link.author %}<span class="muted">{{ link.author }}</span>{% endif %}
+      {%- if link.at %}<span class="muted">{{ link.at[:19] | replace("T", " ") }}</span>
+      {%- endif %}
+    </div>
+    <div>{{ link.summary }}</div>
+    {%- if link.version %}
+    <div class="muted">Версия расчёта: {{ link.version }}</div>
+    {%- endif %}
+    {%- if link.stale_if %}
+    <div class="muted">Изменится — устареет: {{ link.stale_if }}</div>
+    {%- endif %}
+    {%- if link.href %}
+    <div><a href="{{ prefix }}{{ link.href }}">подробности</a></div>
+    {%- endif %}
+  </li>
+  {% endfor %}
+</ol>
+
+{{ act.exif_forms(prefix, csrf, item.id) }}
+{{ act.trash_form(prefix, csrf, [item.id], "manual",
+                  prefix ~ "/media/" ~ item.id) }}
+</div>
+</div>
+{% endblock %}

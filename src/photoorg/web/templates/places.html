@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Места</h2>
+<p class="muted">
+  Ручное место участвует в привязке первым и не изменяется кластеризацией.
+  Вычисленное место — предположение: его центр и радиус пересчитываются при
+  каждом прогоне, но название, данное человеком, переживает пересчёт.
+</p>
+
+<form method="post" action="{{ prefix }}/place/add">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="name" placeholder="Дом, Дача, Работа" required>
+  <input type="text" name="lat" placeholder="широта" required style="min-width:120px">
+  <input type="text" name="lon" placeholder="долгота" required style="min-width:120px">
+  <input type="text" name="radius" placeholder="радиус, м" style="min-width:110px">
+  <button>Добавить ручное место</button>
+</form>
+
+{% if places %}
+<table>
+  <tr><th>id</th><th>Место</th><th>Тип</th><th>Фото</th><th>Радиус</th>
+      <th>Населённый пункт</th></tr>
+  {% for row in places %}
+  <tr>
+    <td>{{ row.id }}</td>
+    <td><a href="{{ prefix }}/place/{{ row.id }}">{{ row.name }}</a></td>
+    <td class="muted">
+      {%- if not row.active %}слито в #{{ row.merged_into }}
+      {%- else %}{{ "ручное" if row.kind == "manual" else "кластер" }}
+        {%- if row.name_source == "manual" %}, имя вручную{% endif %}
+      {%- endif -%}
+    </td>
+    <td>{{ row.member_count }}</td>
+    <td>{{ "%.0f" | format(row.radius_m) }} м</td>
+    <td class="muted">
+      {{- [row.city, row.region, row.country] | select | join(", ") -}}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="muted">Мест нет: задайте ручные и запустите
+  <code>photoorg geo cluster</code>.</p>
+{% endif %}
+
+<h2>Фотографии без координат</h2>
+{% if years %}
+{% set top = years | map(attribute="files") | max %}
+{% for row in years %}
+<div class="row">
+  <span class="name"><a href="{{ prefix }}/gallery?gps=without&amp;year={{
+    (row.year or '') | urlencode }}">{{ row.year or "без даты" }}</a></span>
+  <span class="count">{{ row.files }}</span>
+  <span class="bar" style="width:{{ [1, (row.files / top * 100) | round | int] | max
+    if top and row.files else 0 }}%"></span>
+  <span class="muted">кандидатов {{ row.candidates or 0 }}</span>
+</div>
+{% endfor %}
+<p class="muted">
+  Кадры до августа 2011 кандидатов не получают: треков за те годы не существует
+  ни в одном источнике. Для них есть ручная привязка события целиком.
+</p>
+{% else %}
+<p class="muted">Все фотографии с координатами.</p>
+{% endif %}
+{% endblock %}

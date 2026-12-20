@@ -1,0 +1,100 @@
+{# Поездка за диапазон дат: маршрут, остановки, кадры. Страница только читает
+   и ничего не утверждает: название и состав поездки — дело человека, и здесь
+   их нет. #}
+{% extends "base.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ root }}/static/vendor-leaflet.css">
+{% endblock %}
+{% block main %}
+<h2>Поездка {{ trip.first_day }} — {{ trip.last_day }}</h2>
+
+<form method="get" action="{{ prefix }}/trip">
+  <label>с <input type="date" name="from" value="{{ trip.first_day }}"></label>
+  <label>по <input type="date" name="to" value="{{ trip.last_day }}"></label>
+  <button type="submit">Показать</button>
+</form>
+
+<p class="muted">
+  Кадров за диапазон: <b>{{ trip.media }}</b>, точек маршрута:
+  <b>{{ points|length }}</b>, остановок: <b>{{ trip.stops|length }}</b>.
+  {%- if trip.uncertain %}
+  Ещё <b>{{ trip.uncertain }}</b> координат остались предположениями и в линию
+  не вошли: маршрут, проведённый через подобранную точку, выглядит измеренным.
+  {%- endif %}
+  {%- if trip.truncated %}
+  Ещё <b>{{ trip.truncated }}</b> точек не поместились в предел линии: маршрут
+  показан до этого места, а не кончился здесь.
+  {%- endif %}
+  {%- if hidden %}
+  Точки внутри скрытых геозон из маршрута убраны ({{ hidden }}), и линия в этих
+  местах разорвана, а не проведена напрямую: отрезков — {{ segments|length }}.
+  {%- endif %}
+</p>
+
+{% if has_route %}
+<div id="map"
+     {# forceescape: кавычки внутри JSON обрывали атрибут, и набор отрезков
+        приходил в скрипт обрезанным (FINDINGS, 2026-08-12). #}
+     data-segments="{{ segments|tojson|forceescape }}"
+     data-tiles="{{ tiles }}"
+     data-tile-url="{{ root }}/tiles/{z}/{x}/{y}.png"></div>
+{% elif trip.has_route %}
+<p class="notice">
+  После чувствительных геозон подряд идущих точек осталось меньше двух —
+  рисовать нечего. Это говорит о зонах, а не об отсутствии поездки.
+</p>
+{% else %}
+<p class="notice">
+  Подтверждённых координат за этот диапазон меньше двух — рисовать нечего.
+  Одна точка маршрутом не является.
+</p>
+{% endif %}
+
+{% if trip.people %}
+<h3>С кем</h3>
+<p>
+  {%- for row in trip.people %}
+  <a href="{{ prefix }}/gallery?person={{ row.id }}">{{ row.name }}</a>
+  <span class="muted">({{ row.media }})</span>{% if not loop.last %}, {% endif %}
+  {%- endfor %}
+</p>
+{% endif %}
+
+{% if trip.stops %}
+<h3>Остановки</h3>
+{% for stop in trip.stops %}
+<section>
+  <h4><a href="{{ prefix }}/place/{{ stop.id }}">{{ stop.name }}</a>
+      <span class="muted">{{ stop.first_at[:10] }}, кадров {{ stop.media }}</span></h4>
+  <div class="grid">
+    {%- for frame in stop.frames %}
+    <a href="{{ prefix }}/media/{{ frame.id }}">
+      {%- if frame.cache_key %}
+      <img src="{{ prefix }}/thumb/{{ frame.id }}" alt="" loading="lazy">
+      {%- else %}<span class="pill">без миниатюры</span>{% endif %}
+    </a>
+    {%- endfor %}
+  </div>
+</section>
+{% endfor %}
+{% endif %}
+
+{% if trip.events %}
+<h3>Папки за этот диапазон</h3>
+<ul>
+  {%- for row in trip.events %}
+  <li><a href="{{ prefix }}/event?dir={{ row.rel_dir|urlencode }}">{{
+      row.rel_dir }}</a> <span class="muted">({{ row.media }})</span></li>
+  {%- endfor %}
+</ul>
+{% endif %}
+
+<p class="muted">
+  Страница ничего не сохраняет: поездка здесь — это диапазон дат, а не запись в
+  базе. Название и состав утверждает человек, и такой команды пока нет.
+</p>
+{% endblock %}
+{% block scripts %}
+<script src="{{ root }}/static/vendor-leaflet.js"></script>
+<script src="{{ root }}/static/trip.js"></script>
+{% endblock %}

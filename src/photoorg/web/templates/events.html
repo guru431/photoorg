@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>События</h2>
+<p class="muted">
+  Событие — это папка-источник. Имя папки служит названием, пока его не изменили
+  вручную.
+</p>
+<table>
+  <tr><th>Событие</th><th>Файлов</th><th>Период</th><th>Папка</th></tr>
+  {% for row in events %}
+  {% set rel_dir = row.rel_dir or "" %}
+  <tr>
+    <td><a href="{{ prefix }}/event?dir={{ rel_dir | urlencode }}">{{ row.name }}</a></td>
+    <td>{{ row.files }}</td>
+    <td class="muted">{{ (row.first_at or "")[:10] }} … {{ (row.last_at or "")[:10] }}</td>
+    <td class="muted">{{ rel_dir }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

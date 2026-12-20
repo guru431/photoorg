@@ -1,0 +1,79 @@
+{# Где лежат данные одного человека.
+
+   Страница только читает. Удаление остаётся командой: оно необратимо, идёт по
+   всем архивам сразу и заканчивается квитанцией, а кнопка в браузере создала бы
+   впечатление, что это такое же действие, как переименование места. #}
+{% extends "base.html" %}
+{% block main %}
+{% if map.known %}
+<h2>{{ person.name }} <span class="pill">{{ map.alias }}</span> — где хранится</h2>
+{% else %}
+<h2>Человека #{{ map.person_id }} нет — что от него осталось</h2>
+{% if map.residue %}
+<p class="notice">Данные по этому идентификатору ещё есть. Они могли вернуться с реплики.</p>
+{% else %}
+<p class="muted">В прочитанных местах остались только служебные записи, если они есть.</p>
+{% endif %}
+{% endif %}
+
+<div class="tiles">
+  <div class="tile"><div class="value">{{ map.total }}</div>
+    <div class="title">записей о человеке</div>
+    <div class="muted">включая служебные записи</div>
+  </div>
+  <div class="tile"><div class="value">{{ map.biometric }}</div>
+    <div class="title">из них биометрия</div>
+    <div class="muted">векторы, эмбеддинги и вырезки лиц</div>
+  </div>
+  <div class="tile"><div class="value">{{ map.residue }}</div>
+    <div class="title">обязано опустеть</div>
+    <div class="muted">после удаления; журналы сюда не входят</div>
+  </div>
+</div>
+
+{% if map.unreadable %}
+<p class="notice">
+  Прочитать не удалось: {{ map.unreadable | join("; ") }}. Это не «ноль», а «не
+  смотрели»: числа ниже меньше действительных.
+</p>
+{% endif %}
+
+<table>
+  <tr><th>Место</th><th>Что</th><th>Сколько</th></tr>
+  {% for place in map.places %}
+  <tr>
+    <td>{{ place.where }}</td>
+    <td>{{ place.what }}{% if place.biometric %}
+      <span class="pill">биометрия</span>{% endif %}
+      {%- if not place.residue %} <span class="pill">журнал</span>{% endif %}
+      {%- if place.note and place.count %}
+      <div class="muted">{{ place.note }}</div>{% endif %}</td>
+    <td>{{ place.count }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h2>Здесь он тоже есть, но адресовать его нечем</h2>
+<p class="muted">
+  Эти места удаление человека не закрывает и закрыть не может. Молчать о них
+  нельзя: иначе выполненная команда читалась бы как «не осталось ничего».
+</p>
+<ul>
+  {% for item in map.unaddressable %}<li>{{ item }}</li>{% endfor %}
+</ul>
+
+<h2>Удаление</h2>
+<p class="muted">
+  Удаление человека выполняется командой и заканчивается квитанцией — файлом со
+  счётчиками удалённого, состоянием каждого места и собственным отпечатком:
+</p>
+<pre>photoorg person forget {{ map.person_id }} --purge
+photoorg privacy verify &lt;путь к квитанции&gt;</pre>
+<p class="muted">
+  Вторая команда пересчитывает те же места заново. Она нужна не для порядка:
+  архив и каталог <code>data</code> живут под Syncthing и Resilio, и реплика,
+  поднявшаяся через час после удаления, возвращает файлы молча. Внешние реплики
+  проверкой не закрываются — их подтверждает человек, и в квитанции это записано
+  словом «человеком», а не «проверкой».
+</p>
+{% endblock %}

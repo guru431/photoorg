@@ -1,0 +1,133 @@
+{# Сравнение 2–4 копий перед корзиной.
+
+   Страница ничего не удаляет. Кнопка «В корзину» открывает прежнее
+   подтверждение, и другого пути в корзину в проекте нет. Скрипт синхронного
+   зума — улучшение: без него панели остаются обычными картинками рядом, а
+   таблица и выбор работают как работали. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>Сравнение копий</h2>
+
+{% if comparison.frames | length < 2 %}
+<p class="notice">
+  Для сравнения нужно от двух до четырёх кадров. Отметьте их в группе копий или
+  в серии и нажмите «Сравнить».
+</p>
+{% else %}
+
+<div class="compare" data-compare>
+  <div class="compare-controls">
+    <button type="button" data-flipbook hidden>Пролистать (flipbook)</button>
+    <span data-flip-controls hidden>
+      <button type="button" data-flip-step="-1">←</button>
+      <span class="muted" data-flip-label></span>
+      <button type="button" data-flip-step="1">→</button>
+    </span>
+    <button type="button" data-zoom-reset hidden>Сбросить масштаб</button>
+    <span class="muted" data-zoom-label></span>
+    <span class="muted">Колесо — увеличение, перетаскивание — сдвиг; масштаб
+      общий на все панели.</span>
+  </div>
+
+  <div class="compare-panes compare-{{ comparison.frames | length }}">
+    {% for item in comparison.frames %}
+    <figure class="compare-pane">
+      {%- if item.cache_key %}
+      {# `data-full` — оригинал, на который скрипт переключается при увеличении.
+         Без скрипта остаётся превью: страница обязана работать и так. #}
+      <img src="{{ prefix }}/preview/{{ item.id }}" alt="" draggable="false"
+           data-full="{{ prefix }}/full/{{ item.id }}">
+      {%- else %}<div class="empty">производных нет</div>{% endif %}
+      <figcaption>
+        <a href="{{ prefix }}/media/{{ item.id }}">{{
+          item.rel_path.rsplit("\\", 1)[-1] }}</a>
+        {%- if item.id == comparison.best_id %}
+        <span class="pill">останется</span>
+        {%- elif item.state == "indexed" %}<span class="pill">уйдёт</span>
+        {%- else %}<span class="pill">уже в корзине</span>{% endif %}
+      </figcaption>
+    </figure>
+    {% endfor %}
+  </div>
+</div>
+
+<h3>Чем отличаются</h3>
+<table class="compare-table">
+  <tr>
+    <th>поле</th>
+    {% for item in comparison.frames %}<th>{{ loop.index }}</th>{% endfor %}
+  </tr>
+  {% for row in comparison.rows %}
+  <tr class="{{ 'differs' if row.differs }}">
+    <th>{{ row.label }}
+      {%- if row.note %}<br><span class="muted">{{ row.note }}</span>{% endif %}</th>
+    {% for value in row.values %}<td>{{ value }}</td>{% endfor %}
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Подсвечены строки, где значения расходятся. Совпадающие оставлены нарочно:
+  «камера одинаковая» — тоже ответ, и его отсутствие пришлось бы проверять
+  глазами.
+</p>
+
+<h3>Почему предложен именно этот кадр</h3>
+{% if comparison.reasons %}
+<ul>
+  {% for reason in comparison.reasons %}
+  <li>кадр {{ order[reason.media_id] }} — {{ reason.text }}</li>
+  {% endfor %}
+</ul>
+<p class="muted">
+  Доводы не складываются в приговор: правило по умолчанию — «у кого доводов
+  больше», и оно намеренно слабое. Обосновать веса нечем, а выглядела бы
+  взвешенная сумма убедительно. Отметку меняет человек, и в корзину уходит то,
+  что отмечено им.
+</p>
+{% else %}
+<p class="muted">Ни один кадр не выделяется: по всем сравниваемым признакам они
+  одинаковы. Тогда выбирают по пути и папке.</p>
+{% endif %}
+
+<h3>Что произойдёт</h3>
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="reason" value="duplicates">
+  <input type="hidden" name="origin" value="{{ origin }}">
+  <table>
+    <tr><th>в корзину</th><th>кадр</th><th>размер</th><th>решение</th></tr>
+    {% for item in comparison.frames %}
+    <tr>
+      <td>
+        {%- if item.state == "indexed" %}
+        <input type="checkbox" name="media" value="{{ item.id }}"
+               aria-label="унести в корзину"
+               {{ " checked" if item.id != comparison.best_id }}>
+        {%- endif %}
+      </td>
+      <td><a href="{{ prefix }}/media/{{ item.id }}">{{ item.rel_path }}</a></td>
+      <td>{{ item.size | bytes }}</td>
+      <td class="muted">
+        {%- if item.state != "indexed" %}уже не в архиве
+        {%- elif item.id == comparison.best_id %}останется
+        {%- else %}уйдёт{% endif -%}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  <p>Освободится: <b>{{ comparison.savings | bytes }}</b> — если отметки оставить
+    как есть.</p>
+  <button>В корзину</button>
+</form>
+<p class="muted">
+  Откроется подтверждение: файл уедет из архива в корзину на том же томе. Для
+  Syncthing и Resilio это выглядит как удаление и расходится по репликам за
+  минуты. Пустой группу оставить нельзя — последний живой файл приложение унести
+  откажется.
+</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ root }}/static/compare.js"></script>
+{% endblock %}

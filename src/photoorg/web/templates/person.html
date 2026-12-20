@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% import "_faces.html" as fc %}
+{% block main %}
+<h2>{{ person.name }} <span class="pill">{{ person.alias }}</span></h2>
+{# Ссылки на снимки, а не только на разметку: страница человека была верстаком
+   подтверждений и не давала ни одного способа посмотреть его кадры — тот, кому
+   нужны «мамины фото за 2019», шёл в галерею и искал её в общем списке.
+   Ссылки идут по идентификатору: имя человека в адресной строке оседает в
+   истории браузера и в Referer. Матрица совместных появлений здесь намеренно не
+   дублируется — она целиком живёт в `together.html`. #}
+<p>
+  <a href="{{ prefix }}/gallery?person={{ person.id }}">Все кадры этого человека</a>
+  · <a href="{{ prefix }}/together">кто был вместе</a>
+</p>
+{% if years %}
+<p class="muted">По годам:
+  {% for row in years %}<a
+    href="{{ prefix }}/gallery?person={{ person.id }}&amp;year={{ row.year }}"
+    >{{ row.year }}</a>&nbsp;({{ row.files }}){% if not loop.last %} · {% endif %}
+  {%- endfor %}. Считаются кадры с <b>подтверждённым</b> лицом.</p>
+{% endif %}
+<p class="muted">
+  Показан этот архив. Где данные этого человека лежат во всём рабочем
+  пространстве — <a href="{{ root }}/privacy/person/{{ person.id }}">карта хранения</a>.
+</p>
+{% if person.threshold_delta %}
+<p class="muted">Персональная поправка порога:
+  {{ "%+.3f" | format(person.threshold_delta) }}</p>
+{% endif %}
+
+<h2>Прототипы ({{ prototypes | length }})</h2>
+{% if intervals %}
+{% for start, end, items, manual in intervals %}
+<p class="muted">{{ start }}–{{ end }}: {{ items | length }} эталонов, из них
+  ручных {{ manual }}</p>
+<div class="faces">
+  {% for item in items %}{{ fc.figure(prefix, csrf, item) }}{% endfor %}
+</div>
+{% endfor %}
+{% else %}
+<p class="muted">
+  Эталонов нет. Отметьте несколько лиц этого человека вручную — на снимках
+  разных лет, ракурсов и камер. Без ручных эталонов система себя не
+  подтверждает.
+</p>
+{% endif %}
+
+{% if gaps %}
+<div class="notice">
+  Пробелы покрытия: {% for start, end in gaps %}{{ start }}–{{ end }}
+  {%- if not loop.last %}, {% endif %}{% endfor %}. В этих периодах есть
+  подтверждённые лица, но нет эталонов этих лет. Надёжность может снизиться;
+  эталоны других интервалов всё равно участвуют в сравнении.
+</div>
+{% endif %}
+
+<h2>Готово к пакетному подтверждению ({{ batch | length }})</h2>
+{% if batch %}
+<p class="muted">Просмотрите сетку целиком и снимите галочки там, где это не он.
+  Одна кнопка — одно решение по всем оставшимся.</p>
+<form method="post" action="{{ prefix }}/faces/confirm-batch">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="person" value="{{ person.id }}">
+  <div class="faces">
+    {% for item in batch %}{{ fc.figure(prefix, csrf, item, checkbox=true) }}{% endfor %}
+  </div>
+  <button>Подтвердить отмеченные</button>
+</form>
+{% else %}
+<p class="muted">Пусто.</p>
+{% endif %}
+
+<h2>Предположения, требующие просмотра ({{ suggested | length }})</h2>
+{{ fc.decisions(prefix, csrf, suggested, person.id) }}
+
+<h2>Подтверждённые лица ({{ confirmed | length }})</h2>
+{% if confirmed %}
+<div class="faces">
+  {% for item in confirmed %}{{ fc.figure(prefix, csrf, item) }}{% endfor %}
+</div>
+{% else %}
+<p class="muted">Пока ни одного.</p>
+{% endif %}
+{% endblock %}

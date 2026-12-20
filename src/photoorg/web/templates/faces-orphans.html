@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Привязка сохранённых решений</h2>
+<p><a href="{{ prefix }}/faces/queue">Очередь лиц</a>
+   {% if after %} · <a href="{{ prefix }}/faces/orphans">К началу очереди</a>{% endif %}</p>
+{% if label %}
+<p><a href="{{ prefix }}/media/{{ label.media_id }}">{{ label.rel_path }}</a></p>
+<p>Сохранённое решение:
+  {% if label.status == "confirmed" %}Это {{ label.person_name }}
+  {% elif label.status == "rejected" %}Это не {{ label.person_name }}
+  {% else %}Нет в справочнике{% endif %}.
+</p>
+{% if label.thumb_key %}
+<figure class="reattach-frame">
+  <img src="{{ prefix }}/preview/{{ label.media_id }}" alt="Кадр с прежней и текущими рамками">
+  {% if original_box %}
+  <span class="reattach-box reattach-old"
+        style="left:{{ original_box[0] * 100 }}%;top:{{ original_box[1] * 100 }}%;width:{{ original_box[2] * 100 }}%;height:{{ original_box[3] * 100 }}%">Была</span>
+  {% endif %}
+  {% for row in detections %}
+  <span class="reattach-box"
+        style="left:{{ row.bbox_x * 100 }}%;top:{{ row.bbox_y * 100 }}%;width:{{ row.bbox_w * 100 }}%;height:{{ row.bbox_h * 100 }}%">{{ loop.index }}</span>
+  {% endfor %}
+</figure>
+{% elif original_box %}
+<p>Прежняя рамка (x, y, ширина, высота в долях кадра): {{ original_box | join(", ") }}.</p>
+{% endif %}
+{% if not original_box %}<p class="muted">Геометрия прежней рамки недоступна.</p>{% endif %}
+{% if detections %}
+<form method="post" action="{{ prefix }}/faces/orphans/{{ label.id }}/attach">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="label" value="{{ snapshot }}">
+  <fieldset>
+    <legend>Выберите новую рамку</legend>
+    {% for row in detections %}
+    <label><input type="radio" name="face" required value="{{ row.face_id }}|{{ row | face_snapshot }}">
+      Рамка {{ loop.index }}{% if not label.thumb_key %} ({{ row.bbox_x }}, {{ row.bbox_y }}, {{ row.bbox_w }}, {{ row.bbox_h }}){% endif %}</label>
+    {% endfor %}
+  </fieldset>
+  <button>Привязать решение</button>
+</form>
+{% else %}
+<p>На кадре пока нет новых детекций.</p>
+{% endif %}
+<p><a href="{{ prefix }}/faces/orphans?after={{ label.id }}">Отложить и перейти дальше</a></p>
+{% elif after %}
+<p>Дальше решений нет. Отложенные решения доступны с начала очереди.</p>
+{% else %}
+<p>Все сохранённые решения привязаны.</p>
+{% endif %}
+{% endblock %}

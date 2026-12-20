@@ -1,0 +1,168 @@
+{# Календарь полноты: что в архиве есть по месяцам и чего, похоже, не хватает.
+
+   Тепло ячейки — доля от самого полного месяца, и рядом всегда стоит число:
+   цвет отвечает на вопрос «где густо», число — на вопрос «сколько». Одного
+   цвета мало, потому что решение принимают по второму. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>Календарь полноты</h2>
+<p class="muted">
+  Кадров по месяцам действующей даты — той самой, через которую идут все
+  временны́е выборки проекта. Кадры без даты в матрицу не попадают и считаются
+  отдельно: «дата неизвестна» — не то же самое, что «снято в январе».
+</p>
+
+<form method="get" action="{{ prefix }}/calendar">
+  <label>Камера
+    <select name="camera">
+      <option value="">все</option>
+      {% for row in cameras %}
+      <option value="{{ row.name }}"{{ " selected" if row.name == camera }}>
+        {{ row.name }} ({{ row.n }})</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Человек
+    <select name="person">
+      <option value="">все</option>
+      {% for row in people %}
+      <option value="{{ row.id }}"{{ " selected" if row.id == person_id }}>
+        {{ row.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Место
+    <select name="place">
+      <option value="">все</option>
+      {% for row in places %}
+      <option value="{{ row.id }}"{{ " selected" if row.id == place_id }}>
+        {{ row.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button>Показать</button>
+  <a href="{{ prefix }}/calendar">сбросить</a>
+</form>
+
+<p>Всего под фильтром: <b>{{ matrix.total }}</b> кадров.
+  Без действующей даты: {{ matrix.undated }}.</p>
+
+{% if matrix.years %}
+{# Ячейка ведёт в галерею года с теми же человеком и местом: число в ней
+   посчитано под фильтром, и ссылка с одним годом открывала весь год всех людей
+   (FINDINGS, 2026-09-26). Камеры и месяца у галереи нет — это сказано под
+   таблицей, а не спрятано. #}
+{% set carried = ("&person=" ~ person_id if person_id else "")
+                 ~ ("&place=" ~ place_id if place_id else "") %}
+<div class="calendar-scroll">
+<table class="calendar">
+  <tr>
+    <th>год</th>
+    {% for index in range(1, 13) %}<th>{{ months[index] }}</th>{% endfor %}
+    <th>за год</th>
+  </tr>
+  {% for year in matrix.years %}
+  <tr>
+    <th>{{ year }}</th>
+    {% for month in range(1, 13) %}
+    {% set value = matrix.cell(year, month) %}
+    {# Пять ступеней, а не плавная шкала: плавную невозможно прочитать глазом,
+       а решение принимается по «пусто / мало / обычно / много». #}
+    {% set level = 0 if not value else
+       (1 if value * 8 <= matrix.peak else
+        (2 if value * 4 <= matrix.peak else
+         (3 if value * 2 <= matrix.peak else 4))) %}
+    <td class="heat heat-{{ level }}"
+        title="{{ months[month] }} {{ year }}: {{ value }}">
+      {%- if value %}<a href="{{ prefix }}/gallery?year={{ year }}{{ carried }}">{{ value }}</a>
+      {%- else %}<span class="muted">·</span>{% endif -%}
+    </td>
+    {% endfor %}
+    <td class="muted">{{ matrix.year_total(year) }}</td>
+  </tr>
+  {% endfor %}
+</table>
+</div>
+<p class="muted">
+  Число ведёт в галерею этого года с тем же человеком и местом. Месяца и камеры
+  галерея не различает, поэтому кадров там может оказаться больше, чем в ячейке.
+</p>
+{% else %}
+<p class="notice">Ни одного кадра с действующей датой под этим фильтром.</p>
+{% endif %}
+
+<h2>Пропуски</h2>
+<p class="muted">
+  Правило целиком: месяц попадает сюда, если тот же месяц снимался хотя бы в
+  {{ min_neighbours }} из соседних лет (±{{ neighbourhood }} года) — и при этом
+  здесь либо пусто, либо меньше {{ (low_share * 100) | int }}% медианы соседей.
+  Никаких доверительных интервалов: у личного архива десятки лет, и «аномалия по
+  трём точкам» — гадание, которое выглядит как измерение. С правилом можно
+  спорить, поэтому оно напечатано, а не спрятано.
+</p>
+
+{% if gaps %}
+<table>
+  <tr><th>месяц</th><th>что не так</th><th>кадров</th><th>обычно</th>
+      <th>где искать</th></tr>
+  {% for gap in gaps %}
+  <tr>
+    <td><b>{{ gap.title }}</b></td>
+    <td>
+      {{- "пусто, а обычно снимали" if gap.kind == "empty" else "необычно мало" }}
+      {%- if gap.note %}<br><span class="pill">известно</span>
+      <span class="muted">{{ gap.note }}</span>{% endif %}
+    </td>
+    <td>{{ gap.count }}</td>
+    <td class="muted">{{ "%.0f" | format(gap.expected) }}
+      (соседи: {{ gap.neighbours | join(", ") }})</td>
+    <td class="muted">
+      {%- if gap.before %}до: {{ gap.before.folder or "корень" }}
+      <span class="muted">({{ gap.before.at }})</span>{% endif %}
+      {%- if gap.after %}<br>после: {{ gap.after.folder or "корень" }}
+      <span class="muted">({{ gap.after.at }})</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  «Где искать» — соседние по времени папки архива. Если материала нет и там,
+  проверьте реплики Syncthing и Resilio и не разобранные носители: неполная
+  синхронизация выглядит в календаре ровно так же, как месяц без съёмки.
+</p>
+{% else %}
+<p>Пропусков по этому правилу нет.</p>
+{% endif %}
+
+<h3>Известные периоды без съёмки</h3>
+<p class="muted">
+  Отметка не убирает пропуск из списка и не меняет чисел — она пишет рядом
+  причину. Скрывать строку нельзя: через год никто не вспомнит, почему её нет.
+</p>
+<form method="post" action="{{ prefix }}/calendar/note">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="start" placeholder="2014-03" size="8" required>
+  <input type="text" name="end" placeholder="2014-09" size="8" required>
+  <input type="text" name="note" placeholder="камера в ремонте" required>
+  <button>Отметить</button>
+</form>
+{% if notes %}
+<table>
+  <tr><th>период</th><th>причина</th><th>кем</th><th></th></tr>
+  {% for row in notes %}
+  <tr>
+    <td>{{ row.start_month }} — {{ row.end_month }}</td>
+    <td>{{ row.note }}</td>
+    <td class="muted">{{ row.author }}</td>
+    <td>
+      <form method="post" action="{{ prefix }}/calendar/note">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="drop" value="{{ row.id }}">
+        <button>снять</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

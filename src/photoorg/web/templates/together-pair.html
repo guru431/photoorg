@@ -1,0 +1,56 @@
+{# Одна пара: годы и события. Лента без сглаживания — год, в котором общих
+   кадров нет, отсутствует в таблице, а не показывается нулём: ноль здесь
+   означал бы «проверено и пусто», а проверено только то, что размечено. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>{{ names[first_id] }} и {{ names[second_id] }}</h2>
+<p class="muted">
+  Общих кадров: <b>{{ media }}</b>. Считаются только подтверждённые присвоения.
+  <a href="{{ prefix }}/together">Ко всем парам</a>
+</p>
+
+{% if years %}
+<h3>По годам</h3>
+<table>
+  <tr><th>Год</th><th>Кадров</th><th>Событий</th><th></th></tr>
+  {% for row in years %}
+  <tr>
+    <td>{{ row.year if row.year else "без даты" }}</td>
+    <td>{{ row.media }}</td>
+    <td>{{ row.events }}</td>
+    <td>
+      {# У кадров без действующей даты года нет, и ссылка «за год» вела бы в
+         пустую галерею — вместо неё честное объяснение. #}
+      {% if row.year %}
+      <a href="{{ prefix }}/gallery?person={{ first_id }}&year={{ row.year }}">{{
+        names[first_id] }}</a>,
+      <a href="{{ prefix }}/gallery?person={{ second_id }}&year={{ row.year }}">{{
+        names[second_id] }}</a>
+      {% else %}
+      <span class="muted">действующей даты нет — год неизвестен</span>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h3>По событиям</h3>
+<table>
+  <tr><th>Событие</th><th>Кадров</th><th>Когда</th></tr>
+  {% for row in events %}
+  <tr>
+    <td><a href="{{ prefix }}/event?dir={{ row.rel_dir|urlencode }}">{{
+        row.rel_dir }}</a></td>
+    <td>{{ row.media }}</td>
+    <td>{{ row.first_at[:10] if row.first_at else "без даты" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p class="notice">
+  Общих подтверждённых кадров нет. Это говорит о разметке, а не о людях:
+  <a href="{{ prefix }}/together">на общей странице</a> видно, какая
+  доля архива вообще размечена.
+</p>
+{% endif %}
+{% endblock %}

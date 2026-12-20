@@ -1,0 +1,58 @@
+{# Одно курируемое событие: из чего собрано и что в нём сейчас. #}
+{% extends "base.html" %}
+{% block main %}
+<h2>{{ event.title }}</h2>
+<p class="muted">
+  Собрано {{ event.created_at[:10] }}, автор {{ event.author }}.
+  {% if event.reason %}Граница проведена так: {{ event.reason }}{% endif %}
+  <a href="{{ prefix }}/curated">Ко всем событиям</a>
+</p>
+
+<h3>Из каких папок</h3>
+<ul>
+  {%- for member in event.members %}
+  <li><a href="{{ prefix }}/event?dir={{ member.rel_dir|urlencode }}">{{
+      member.rel_dir }}</a></li>
+  {%- endfor %}
+</ul>
+
+<h3>Кадры <span class="muted">({{ items|length }})</span></h3>
+{% if items %}
+<div class="grid">
+  {%- for row in items %}
+  <a href="{{ prefix }}/media/{{ row.id }}">
+    {%- if row.cache_key %}
+    <img src="{{ prefix }}/thumb/{{ row.id }}" alt="" loading="lazy">
+    {%- else %}<span class="pill">без миниатюры</span>{% endif %}
+  </a>
+  {%- endfor %}
+</div>
+{% else %}
+<p class="notice">
+  В этих папках сейчас нет проиндексированных кадров. Папки могли быть
+  переименованы: состав события держится за путь, а не за список кадров.
+</p>
+{% endif %}
+
+{# Кнопка существует, только пока у события есть хоть одна папка: у пустого
+   состава `members[0]` — undefined, и форма уходила с пустой областью, то есть
+   просила собрать историю ни по чему (FINDINGS, 2026-08-15). #}
+{% if event.members %}
+<form method="post" action="{{ prefix }}/story/build">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="scope" value="event">
+  <input type="hidden" name="value" value="{{ event.members[0].rel_dir }}">
+  <input type="hidden" name="title" value="{{ event.title }}">
+  <button type="submit">Собрать историю по первой папке</button>
+</form>
+<p class="muted">
+  История собирается по одной папке: отбор кадров (`stories.py`) работает с
+  одной областью, и склеивать две здесь значило бы делать это молча и не тем
+  алгоритмом, которым он объясняет свой выбор.
+</p>
+{% else %}
+<p class="muted">
+  Собирать историю не по чему: в событии не осталось ни одной папки.
+</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Ошибки обработки</h2>
+<p class="muted">
+  Временная ошибка — свойство момента (сеть, занятость, таймаут), её повторяют.
+  Постоянная — свойство файла, повтор её не изменит. Смешивать их нельзя: обрыв
+  SMB, записанный как повреждение, превращает сбой сети в массовый брак.
+</p>
+
+{% if not summary %}
+<p class="muted">Открытых ошибок нет.</p>
+{% else %}
+<table>
+  <tr><th>Этап</th><th>Категория</th><th>Тип</th><th>Файлов</th></tr>
+  {% for row in summary %}
+  <tr>
+    <td>{{ row.stage }}</td>
+    <td><a href="{{ prefix }}/errors?category={{ row.category | urlencode }}">{{
+      titles.get(row.category, row.category) }}</a></td>
+    <td class="muted">{{ "временная" if row.transient else "постоянная" }}</td>
+    <td>{{ row.files }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<h2>Повторная обработка</h2>
+<p>
+  Повтор читает архив и держит запись в базе часами, поэтому выполняется
+  командой, а не кнопкой — интерфейс обязан оставаться отзывчивым и работать на
+  чтение, пока идёт длинный проход:
+</p>
+<pre><code>photoorg errors retry --transient</code></pre>
+<p class="muted">
+  Без <code>--transient</code> повторяются и постоянные ошибки: это осмысленно
+  после починки причины, например после появления доступа к каталогу.
+</p>
+
+{% if items %}
+<h2>Файлы: {{ titles.get(category, category) if category else "последние" }}</h2>
+<table>
+  <tr><th>Файл</th><th>Категория</th><th>Попыток</th><th>Последний раз</th></tr>
+  {% for row in items %}
+  <tr>
+    <td>{% if row.media_id %}<a href="{{ prefix }}/media/{{ row.media_id }}">{{
+      row.rel_path }}</a>{% else %}{{ row.rel_path or "" }}{% endif %}</td>
+    <td class="muted">{{ row.category }}</td>
+    <td>{{ row.attempts }}</td>
+    <td class="muted">{{ (row.last_seen_at or "")[:19] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endif %}
+{% endblock %}

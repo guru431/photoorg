@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Зависимости результатов</h2>
+<p class="muted">
+  Дата съёмки, снимок треков, модель лиц, пороги распознавания и состав близкого
+  круга влияют на несколько последующих результатов сразу. Здесь видно, что от
+  чего зависит и что уже посчитано при других входах.
+</p>
+
+{% if stale %}
+<p class="notice">
+  Устарело результатов: {{ stale|length }}. Устаревшее не удаляется и не
+  пересчитывается само — оно перестаёт соответствовать входам, и это надо
+  видеть, а не узнавать по странному ответу интерфейса.
+</p>
+{% endif %}
+
+<table>
+  <tr><th>результат</th><th>строк</th><th>состояние</th><th>зависит от</th>
+      <th>чем пересчитать</th></tr>
+  {% for item in nodes %}
+  <tr>
+    <td>{{ item.node.title }}</td>
+    <td>{{ item.rows }}</td>
+    <td>
+      {%- if item.status == "stale" %}<b>устарело</b>
+      {%- elif item.status == "fresh" %}соответствует входам
+      {%- else %}не отмечено{% endif -%}
+      {% if item.updated_at %}<br><span class="muted">{{
+        item.updated_at[:19] | replace("T", " ") }}</span>{% endif %}
+    </td>
+    <td class="muted">{% for name, title in item.inputs.items() %}{{ title }}{%
+      if not loop.last %}, {% endif %}{% endfor %}</td>
+    <td>
+      <code>{{ item.node.command }}</code>
+      {% if not item.node.safe %}
+      <br><span class="pill">трогает решения человека</span>
+      {% endif %}
+      {% if item.node.note %}<br><span class="muted">{{ item.node.note }}</span>{% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+
+<p class="muted">
+  «Не отмечено» — честное состояние результатов, посчитанных до появления
+  реестра: сказать про них «соответствует входам» было бы догадкой. Отметка
+  появляется при следующем пересчёте.
+</p>
+
+<h2>Входы</h2>
+<table>
+  <tr><th>вход</th><th>отпечаток состояния</th></tr>
+  {% for name, value in inputs.items() %}
+  <tr><td>{{ titles[name] }}</td><td class="muted"><code>{{ value }}</code></td></tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Отпечаток — это состояние входа, а не время его правки: повторный прогон,
+  ничего не изменивший, не делает соседей устаревшими.
+</p>
+
+<h2>Всегда свежее</h2>
+<ul>
+  {% for name, text in always_fresh.items() %}
+  <li><b>{{ name }}</b> — {{ text }}</li>
+  {% endfor %}
+</ul>
+
+<p class="muted">
+  Кнопки «пересчитать» здесь нет намеренно: пересчёт кандидатов по живому архиву
+  — это минуты, детекция лиц — часы, а очереди задач в проекте нет по решению.
+  Команда выполняется в терминале, и её последствия для решений человека
+  названы в таблице.
+</p>
+{% endblock %}

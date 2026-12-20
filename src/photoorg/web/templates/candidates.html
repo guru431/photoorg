@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Съёмки без координат</h2>
+<p><a href="{{ prefix }}/geo/manual">История ручных привязок</a></p>
+<p class="muted">
+  Координата подобрана по треку и является <i>предположением</i>. Подтверждение
+  идёт съёмкой целиком: кадров десятки тысяч, и поштучный просмотр в бюджет
+  времени не помещается. Неопределённость — оценка в метрах, а не гарантия.
+</p>
+
+{% if not groups %}
+<p class="muted">
+  Кандидатов нет. Загрузите треки (<code>photoorg geo import-tracks</code>) и
+  постройте кандидатов (<code>photoorg geo candidates</code>).
+</p>
+{% else %}
+<table>
+  <tr><th>Съёмка</th><th>Кадров</th><th>Неопределённость</th><th>Способ</th>
+      <th>Сдвиг часов</th><th>Источник</th><th>Решение</th></tr>
+  {% for row in groups %}
+  <tr>
+    <td>
+      <a href="{{ prefix }}/geo/group?key={{ row.group_key | urlencode }}">{{
+        row.folder or "корень" }}</a>
+      <div class="muted">{{ row.day }} · {{ row.camera or "—" }}</div>
+    </td>
+    <td>{{ row.frames }}</td>
+    <td>{{ "%.0f" | format(row.best_m) }}…{{ "%.0f" | format(row.worst_m) }} м
+      {%- if row.spread_m is not none %}
+      <div class="muted">разброс точек {{ "%.0f" | format(row.spread_m) }} м</div>
+      {%- endif %}
+    </td>
+    <td class="muted">{{ methods.get(row.method, row.method) }}</td>
+    <td class="muted">{{ offsets.get(row.offset_method, row.offset_method or "—") }}</td>
+    <td class="muted">
+      {% if row.sources|length > 1 %}Смешанные{% endif %}
+      {% for code, owner in row.sources %}
+      <div>{{ code }}{% if owner %} ({{ owner }}){% endif %}</div>
+      {% else %}—{% endfor %}
+    </td>
+    <td>
+      <a href="{{ prefix }}/geo/group?key={{ row.group_key | urlencode }}">Проверить {{ row.frames }}</a>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if sources %}
+<h2>Источники треков</h2>
+<table>
+  <tr><th>Источник</th><th>Тип</th><th>Владелец</th><th>Точек</th><th>Дублей</th>
+      <th>Поправка импорта</th></tr>
+  {% for row in sources %}
+  <tr>
+    <td><code>{{ row.code }}</code></td>
+    <td>{{ row.kind }}</td>
+    <td class="muted">{{ row.owner or "—" }}</td>
+    <td>{{ row.points }}</td>
+    <td>{{ row.duplicates }}</td>
+    <td class="muted">{{ (row.offset_seconds | offset) ~ " с"
+      if row.offset_seconds else "—" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Точки чужого телефона годятся только там, где владельцы устройств были вместе.
+  Владелец показан явно именно поэтому.
+</p>
+{% endif %}
+
+{% if time_offsets %}
+<h2>Поправки часов камер</h2>
+<table>
+  <tr><th>Съёмка</th><th>День</th><th>Камера</th><th>Сдвиг</th><th>Способ</th>
+      <th>Качество подгонки</th></tr>
+  {% for row in time_offsets %}
+  <tr>
+    <td class="muted">{{ row.folder }}</td>
+    <td>{{ row.shoot_day or row.day }}</td>
+    <td class="muted">{{ row.camera_model or row.camera or "—" }}</td>
+    <td>{{ row.seconds | offset }}</td>
+    <td class="muted">{{ offsets.get(row.method, row.method) }}</td>
+    <td class="muted">
+      {%- if row.fit_quality %}контраст {{ "%.1f" | format(row.fit_quality) }}×
+      {%- elif row.spread_seconds is not none %}разброс {{ row.spread_seconds }} с
+      {%- else %}—{% endif -%}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

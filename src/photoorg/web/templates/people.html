@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Справочник людей</h2>
+<p class="muted">
+  Справочник общий на всё рабочее пространство: имя, псевдоним и год рождения
+  существуют в одном месте, а подтверждения лиц остаются в своём архиве.
+  Человек, размеченный в одном архиве, узнаётся в остальных.
+</p>
+
+<form method="post" action="{{ root }}/people">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="search" name="q" placeholder="имя или псевдоним" value="{{ query }}">
+  <button type="submit">Найти</button>
+  {% if query %}<a href="{{ root }}/people">сбросить</a>{% endif %}
+  <a href="{{ prefix }}/faces/probe">Искать по фотографии</a>
+</form>
+
+{% if unreadable %}
+<p class="notice">
+  Не прочитаны архивы: {{ unreadable|join(", ") }}. Их подтверждения в счётчиках
+  ниже не учтены — это меньше, чем есть на самом деле, а не «столько и есть».
+</p>
+{% endif %}
+
+{% if people %}
+<table>
+  <tr>
+    <th>Имя</th><th>Псевдоним</th><th>Год рождения</th>
+    {% for item in archives %}<th>{{ item.title }}</th>{% endfor %}
+    <th>Эталонов в справочнике</th><th>Близкий круг</th><th>Хранение</th>
+  </tr>
+  {% for row in people %}
+  <tr>
+    <td>{{ row.name }}</td>
+    <td><span class="pill">{{ row.alias }}</span></td>
+    <td>{{ row.birth_year or "—" }}</td>
+    {% for item in archives %}
+    <td><a href="{{ root }}/a/{{ item.id }}/person/{{ row.id }}">{{
+        row.counts.get(item.id, 0) }}</a></td>
+    {% endfor %}
+    <td>{{ row.prototypes }}</td>
+    <td>
+      <form method="post" action="{{ root }}/people/circle">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="person" value="{{ row.id }}">
+        <input type="hidden" name="value" value="{{ 0 if row.inner_circle else 1 }}">
+        <button>{{ "свой" if row.inner_circle else "не отмечен" }}</button>
+      </form>
+    </td>
+    <td><a href="{{ root }}/privacy/person/{{ row.id }}">где лежит</a></td>
+  </tr>
+  {% endfor %}
+</table>
+<p class="muted">
+  Близкий круг нужен ровно для одного — признака значимости кадра (этап 5): на
+  кадре, где подтверждён кто-то из круга, удаление не предлагается никогда.
+  Ни на распознавание, ни на пороги отметка не влияет.
+</p>
+{% elif query %}
+<p class="notice">По запросу «{{ query }}» никого не найдено.</p>
+{% else %}
+<p class="notice">
+  В справочнике никого нет. Заводить людей вручную по одному не обязательно:
+  кластеризация лиц (этап 1b) предложит готовые группы, и человек заводится
+  прямо из кластера.
+</p>
+{% endif %}
+
+<h2>Завести человека</h2>
+<form method="post" action="{{ root }}/people/add">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="text" name="name" placeholder="имя" required>
+  <input type="text" name="birth_year" placeholder="год рождения"
+         inputmode="numeric" size="6">
+  <button type="submit">Добавить</button>
+</form>
+<p class="muted">
+  Год рождения задаёт допустимый возрастной интервал эталонов. Оценка возраста
+  модели показывается только как подсказка и не меняет эту запись.
+</p>
+{% endblock %}

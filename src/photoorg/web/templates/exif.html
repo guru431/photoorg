@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>Запись в оригиналы</h2>
+
+<p class="muted">
+  Единственное место, где приложение меняет содержимое файлов архива. У каждого
+  пакета есть копия оригиналов рядом с корзиной и снимок прежних значений: откат
+  возвращает теги такими, какими они были, включая их отсутствие.
+</p>
+
+{% if not batches %}
+<p class="notice">
+  Записей не было. План и запись начинаются с выбора кадров — в галерее или на
+  карточке файла; из командной строки —
+  <code>photoorg exif preview --dates --folder &lt;папка&gt;</code>.
+</p>
+{% else %}
+<table>
+  <tr><th>пакет</th><th>когда</th><th>что</th><th>записано</th>
+      <th>состояние</th><th></th></tr>
+  {% for row in batches %}
+  <tr>
+    <td><a href="{{ prefix }}/exif?batch={{ row.batch_id }}">{{ row.batch_id[:8] }}</a></td>
+    <td>{{ row.created_at[:19] | replace("T", " ") }}</td>
+    <td>{{ titles.get(row.kind, row.kind) }}</td>
+    <td>{{ row.written }} из {{ row.requested }}</td>
+    <td>
+      {%- if row.rolled_back_at %}откачен
+      {%- elif row.incomplete %}запись прервана
+      {%- elif row.status == "failed" %}с отказами: {{ row.failed }}
+      {%- else %}записан{% endif -%}
+    </td>
+    <td>
+      {% if row.can_rollback %}
+      <form method="post" action="{{ prefix }}/exif/rollback">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="batch" value="{{ row.batch_id }}">
+        <button>Вернуть прежние значения</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% if offset or batches | length == limit %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/exif?offset={{ [0, offset - limit] | max }}">← предыдущие</a>
+  {% endif %}
+  {% if batches | length == limit %}
+  <a href="{{ prefix }}/exif?offset={{ offset + limit }}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endif %}
+
+{% if batch %}
+<h2>Пакет {{ batch.batch_id[:8] }} — {{ titles.get(batch.kind, batch.kind) }}</h2>
+<p class="muted">Копии оригиналов: {{ batch.root }}</p>
+{% if batch.incomplete and not batch.rolled_back_at %}
+<p class="notice">Запись прервана. Для сверки файлов сохранён манифест
+  <code>{{ batch.root }}/manifest.jsonl</code>.</p>
+{% endif %}
+{% if batch.kind == 'file-date' %}
+<p>Восстановление времени изменения выполняется вручную по <code>mtime_ns_before</code>
+  из <code>{{ batch.root }}/manifest.jsonl</code> после сверки пути и SHA-256.</p>
+{% elif batch.can_rollback %}
+<form method="post" action="{{ prefix }}/exif/rollback">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="batch" value="{{ batch.batch_id }}">
+  <button>Проверить и вернуть прежние значения</button>
+</form>
+{% endif %}
+{% set batch_query = 'batch=' ~ batch.batch_id %}
+<p><a href="{{ prefix }}/exif?{{ batch_query }}{% if not failures %}&amp;failures=1{% endif %}">
+  {{ "Все элементы" if failures else "Только отказы" }}</a></p>
+<table>
+  <tr><th>состояние</th><th>файл</th><th>тег</th><th>было</th><th>стало</th></tr>
+  {% for item in items %}
+  {% set names = ((item.before.keys() | list + item.after.keys() | list) | unique | sort) or [''] %}
+  {% for tag in names %}
+  <tr>
+    <td>{% if loop.first %}
+      {%- if item.status == "written" %}записан
+      {%- elif item.status == "rolled-back" %}откачен
+      {%- elif item.status == "changed-before-write" %}не тронут
+      {%- else %}{{ item.status }}{% endif -%}
+    {% endif %}</td>
+    <td>{% if loop.first %}{{ item.rel_path }}{% endif %}</td>
+    <td>{{ tag }}</td>
+    <td class="muted">{{ item.before.get(tag) or "нет тега" }}</td>
+    <td>{{ item.after.get(tag) or "—" }}</td>
+  </tr>
+  {% endfor %}
+  {% if item.detail %}
+  <tr><td></td><td colspan="4" class="muted">{{ item.detail }}</td></tr>
+  {% endif %}
+  {% endfor %}
+</table>
+{{ ui.pager(prefix ~ '/exif', batch_query ~ ('&failures=1' if failures else ''), item_offset,
+            item_limit, item_total, parameter='item_offset') }}
+{% endif %}
+{% endblock %}

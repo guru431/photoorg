@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+{% block head %}
+<link rel="stylesheet" href="{{ root }}/static/vendor-leaflet.css">
+{% endblock %}
+{% block main %}
+<h2>{{ folder or "корень" }}</h2>
+<p class="muted">{{ day }} · {{ camera or "камера неизвестна" }} ·
+  всего кадров {{ counts.values()|sum }}</p>
+
+{% if not frames %}
+<p class="muted">Кандидатов нет.</p>
+{% else %}
+
+{% set group_url = prefix ~ "/geo/group?key=" ~ (group_key|urlencode) %}
+<p class="muted">
+  {% for state, label in [("suggested", "Ожидают решения"), ("confirmed", "Подтверждены"),
+                           ("rejected", "Отклонены")] %}
+  {% if counts.get(state) and state != current_status %}
+  <a href="{{ group_url }}&status={{ state }}">{{ label }} ({{ counts[state] }})</a>
+  {% else %}{{ label }} ({{ counts.get(state, 0) }}){% endif %}
+  {{ " · " if not loop.last else "" }}
+  {% endfor %}
+</p>
+{% if sources %}
+<p>Источники {% if sources|length > 1 %}(смешанные){% endif %}
+  {% for code, owner in sources %}{{ code }}{% if owner %} ({{ owner }}){% endif %}{{ ", " if not loop.last else "" }}{% endfor %}
+</p>
+{% endif %}
+
+{% if decision.suggested %}
+<form method="post" action="{{ prefix }}/geo/decide">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="key" value="{{ group_key }}">
+  <input type="hidden" name="revision" value="{{ decision.revision }}">
+  {% if decision.stale %}
+  <p class="notice">Нужен повторный подбор. Устаревших предложений {{ decision.stale }}.</p>
+  {% endif %}
+  {% if decision.confirmable < decision.suggested %}
+  <p class="muted">Кадры с координатами из других источников сохранят свои координаты.</p>
+  {% endif %}
+  <button name="action" value="confirm"{% if not decision.confirmable or decision.stale %} disabled{% endif %}>
+    Принять для {{ decision.confirmable }} кадров
+  </button>
+  <button name="action" value="reject">Отклонить {{ decision.suggested }} предложений</button>
+</form>
+{% endif %}
+
+<h3>Где это на карте</h3>
+<p class="muted">
+  Круг — заявленная неопределённость кадра, а не его размер: координата с пятью
+  знаками после запятой выглядит как измерение, тогда как между опорными точками
+  трека она <b>вычислена</b>. Ромбы — сами опорные точки: чем дальше они друг от
+  друга, тем меньше известно о том, что было между ними.
+</p>
+<div id="geo-map"
+     data-points="{{ prefix }}/geo/group/points?key={{ group_key|urlencode }}&status={{ current_status }}&offset={{ offset }}"
+     data-media="{{ prefix }}/media"
+     data-tiles="{{ tiles }}"
+     data-tile-url="{{ root }}/tiles/{z}/{x}/{y}.png"></div>
+<p class="muted" id="geo-map-status"></p>
+<p class="muted">Кадры {{ offset + 1 }}–{{ offset + frames|length }} из {{ total }}.</p>
+{% if offset or offset + limit < total %}
+<p>
+  {% if offset %}<a href="{{ group_url }}&status={{ current_status }}&offset={{ offset - limit }}">← Предыдущие</a>{% endif %}
+  {% if offset + limit < total %}<a href="{{ group_url }}&status={{ current_status }}&offset={{ offset + limit }}">Следующие →</a>{% endif %}
+</p>
+{% endif %}
+
+<table>
+  <tr><th>Кадр</th><th>Снят</th><th>Координата</th><th>Неопределённость</th>
+      <th>До опорной точки</th><th>Способ</th><th>Сдвиг часов</th></tr>
+  {% for row in frames %}
+  <tr>
+    <td><a href="{{ prefix }}/media/{{ row.media_id }}">{{ row.name }}</a></td>
+    <td class="muted">{{ (row.taken_at or "")[:19] }}</td>
+    <td>{{ "%.5f"|format(row.latitude) }}, {{ "%.5f"|format(row.longitude) }}</td>
+    <td>{{ "%.0f"|format(row.uncertainty_m) }} м</td>
+    <td class="muted">{{ row.gap_seconds }} с</td>
+    <td>{{ methods.get(row.method, row.method) }}</td>
+    <td>{{ row.offset_seconds | offset }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+<div class="grid">
+  {% for row in frames[:60] %}
+  <a class="cell" href="{{ prefix }}/media/{{ row.media_id }}">
+    {% if row.cache_key %}
+    <img src="{{ prefix }}/thumb/{{ row.media_id }}" alt="" loading="lazy">
+    {% else %}
+    <div class="empty">миниатюры ещё нет</div>
+    {% endif %}
+    <span title="{{ row.name }}">{{ row.name }}</span>
+  </a>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if frames %}
+<script src="{{ root }}/static/vendor-leaflet.js"></script>
+<script src="{{ root }}/static/geo-map.js"></script>
+{% endif %}
+{% endblock %}

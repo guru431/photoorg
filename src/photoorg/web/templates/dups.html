@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Точные копии</h2>
+
+<p class="muted">
+  Одно и то же содержимое, лежащее в архиве несколько раз: у файлов совпадает
+  контрольная сумма, а не «похожесть». Близкие группы сюда не попадают — среди
+  них соседние кадры съёмки, и предлагать удалить соседний кадр как копию нельзя.
+  Порядок — по объёму, который освободится, если оставить одну копию.
+</p>
+
+{% if not groups %}
+<p class="notice">
+  Групп точных копий нет. Их ищет <code>photoorg dups scan</code>; после
+  переноса копий в корзину группа из списка исчезает.
+</p>
+{% else %}
+<div class="grid">
+  {% for row in groups %}
+  <a class="cell" href="{{ prefix }}/dups/{{ row.id }}">
+    {% if row.sample_id %}
+    <img src="{{ prefix }}/thumb/{{ row.sample_id }}" alt="" loading="lazy">
+    {% else %}
+    <div class="empty">миниатюры нет</div>
+    {% endif %}
+    <span>{{ row.alive }} копий · лишних {{ row.alive - 1 }}</span>
+    <span>освободит {{ row.wasted | bytes }}</span>
+  </a>
+  {% endfor %}
+</div>
+
+{% if offset or groups | length == limit %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/dups?offset={{ [0, offset - limit] | max }}">← предыдущие</a>
+  {% endif %}
+  {% if groups | length == limit %}
+  <a href="{{ prefix }}/dups?offset={{ offset + limit }}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endif %}
+{% endblock %}

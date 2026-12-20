@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Записать в оригиналы — {{ titles[kind] }}</h2>
+{% if preview_changed %}
+<p class="notice">План записи изменился. Проверьте текущие значения и подтвердите его заново.</p>
+{% endif %}
+
+<p class="notice">
+  {% if kind == "file-date" %}
+  Изменится время файла. Прежнее время можно вернуть вручную по <code>mtime_ns_before</code>
+  в манифесте пакета после проверки SHA-256. Команда отката доступна для тегов EXIF.
+  {% else %}
+  Изменятся теги оригиналов. Проверенная копия каждого оригинала ляжет рядом
+  с корзиной, на том же томе. Прежние значения можно вернуть через журнал пакета.
+  {% endif %}
+  Syncthing и Resilio могут разнести изменение по репликам за минуты.
+</p>
+
+{% if not plan.items %}
+<p class="notice">
+  Записывать нечего: ни у одного выбранного файла значения не меняются.
+</p>
+{% else %}
+<div class="tiles">
+  <div class="tile"><div class="value">{{ plan.items | length }}</div>
+    <div class="title">файлов изменится</div>
+    <div class="muted">потолок пакета {{ batch_max }}</div>
+  </div>
+  <div class="tile"><div class="value">{{ plan.bytes | bytes }}</div>
+    <div class="title">займут копии оригиналов</div>
+    <div class="muted">это цена обратимости</div>
+  </div>
+  <div class="tile"><div class="value">{{ plan.refused | length }}</div>
+    <div class="title">пропущено</div>
+    <div class="muted">причина у каждого своя</div>
+  </div>
+</div>
+
+<table>
+  <tr><th>файл</th><th>тег</th><th>было</th><th>станет</th></tr>
+  {% for item in plan.items %}
+  {% if kind == "file-date" %}
+  <tr><td><a href="{{ prefix }}/media/{{ item.media_id }}">{{ item.rel_path }}</a></td>
+      <td>FileModifyDate</td>
+      <td class="muted">{{ item.tags_before.get("FileModifyDate") or "—" }}</td>
+      <td>дата съёмки {{ item.tags_before.get("DateTimeOriginal") or "—" }}</td></tr>
+  {% else %}
+  {% for tag, before, after in item.changes %}
+  <tr>
+    <td>{% if loop.first %}
+      <a href="{{ prefix }}/media/{{ item.media_id }}">{{ item.rel_path }}</a>
+      {% endif %}</td>
+    <td>{{ tag }}</td>
+    <td class="muted">{{ before or "нет тега" }}</td>
+    <td><b>{{ after or "удалить" }}</b></td>
+  </tr>
+  {% endfor %}
+  {% endif %}
+  {% endfor %}
+</table>
+<form method="post" action="{{ prefix }}/exif/write">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="kind" value="{{ kind }}">
+  <input type="hidden" name="origin" value="{{ origin }}">
+  <input type="hidden" name="preview_signature" value="{{ preview_signature }}">
+  {# `forceescape` обязателен: `tojson` экранирует только `<`, `>` и `&`, а
+     собственные кавычки JSON закрывали двойной HTML-атрибут — в DOM от payload
+     оставалась одна фигурная скобка, и запись EXIF получала пустой набор тегов
+     (FINDINGS, 2026-08-12). #}
+  <input type="hidden" name="payload" value="{{ tags | tojson | forceescape }}">
+  {% for media_id in media %}
+  <input type="hidden" name="media" value="{{ media_id }}">
+  {% endfor %}
+  <label><input type="checkbox" name="understood" value="1">
+    понимаю: файлы будут изменены, и это разойдётся по репликам синхронизации</label>
+  {% if plan.items | length > batch_max %}
+  <label><input type="checkbox" name="large" value="1">
+    подтверждаю размер пакета</label>
+  {% endif %}
+  <button>Записать</button>
+</form>
+{% endif %}
+
+{% if plan.refused %}
+<h2>Пропущено</h2>
+<table>
+  {% for row in plan.refused %}
+  <tr><td>{{ row.rel_path }}</td><td class="muted">{{ row.reason }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<p class="muted"><a href="{{ origin or prefix + '/gallery' }}">Отмена</a></p>
+{% endblock %}

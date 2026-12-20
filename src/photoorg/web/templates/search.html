@@ -1,0 +1,40 @@
+{# Поиск. Совпадения по путям — внизу, как и были; сверху блок «похоже, вы
+   искали»: до него запрос «Крым 2019» или имя человека давал пустую страницу,
+   хотя места, годы, подтверждённые люди и теги в базе есть и уже питают фильтры
+   галереи. Ссылки идут на фильтры по идентификаторам — имя человека в адресной
+   строке оседает в истории браузера и в Referer. #}
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% set KINDS = {"combined": "всё сразу", "person": "человек", "place": "место",
+                "tag": "тег", "year": "год", "event": "событие"} %}
+{% block main %}
+<h2>Поиск{% if query %}: {{ query }}{% endif %}</h2>
+{% if stale %}
+<div class="notice">
+  Индекс поиска отстаёт от каталога. Результат может быть неполным.
+  <form method="post" action="{{ prefix }}/search">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="q" value="{{ query }}">
+    <button name="refresh" value="1">Обновить индекс</button>
+  </form>
+</div>
+{% endif %}
+
+{% if guesses %}
+<div class="notice">
+  <b>Похоже, вы искали</b>
+  <ul>
+    {% for guess in guesses %}
+    <li><a href="{{ prefix }}{{ guess.href }}">{{ guess.label }}</a>
+      <span class="muted">— {{ KINDS.get(guess.kind, guess.kind) }}
+      {%- if guess.files is not none %}, {{ guess.files }} кадр(ов){% endif %}</span>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<h3>Совпадения по имени файла и папки</h3>
+<p class="muted">{% if truncated %}Первые {{ limit }} совпадений. Уточните запрос для поиска остальных.{% else %}Найдено: {{ items|length }}{% endif %}</p>
+{{ ui.grid(items, prefix, empty="По этому запросу ничего нет") }}
+{% endblock %}

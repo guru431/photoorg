@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>{{ day }} — {{ total }} снимков</h2>
+{# Выдача дня ограничена, и усечение называется числом: иначе хвост дня
+   пропадал молча, а заголовок считал плитки, а не кадры. #}
+{% if shown < total %}
+<p class="muted">Показаны первые {{ shown }} из {{ total }} в выбранном порядке.</p>
+{% endif %}
+{{ ui.sort_switch(prefix ~ "/day/" ~ day, sort, sort_choices) }}
+{{ ui.grid(items, prefix, empty="В этот день снимков нет",
+           show_score=(sort == "blur")) }}
+{% endblock %}

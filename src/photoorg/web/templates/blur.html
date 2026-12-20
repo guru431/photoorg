@@ -1,0 +1,45 @@
+{# Очередь вероятно размытых.
+
+   Порога, ниже которого кадр «брак», не существует: оценка робастная и
+   относительная (раздел 9 плана дашборда). Поэтому здесь отметки и
+   подтверждение, а не «удалить всё хуже такого-то значения». #}
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% import "_actions.html" as act %}
+{% block main %}
+<h2>Вероятно размытые</h2>
+<p class="muted">
+  Порядок по возрастанию сводной оценки: чем выше кадр, тем меньше в нём резких
+  деталей. Оценка относительная — она упорядочивает кадры,
+  но не объявляет кадр браком.
+  Серии здесь не свёрнуты: свёртка прячет ровно те кадры, ради которых открыт
+  список.
+</p>
+
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {{ ui.grid(items, prefix, empty="Резкость ещё не считалась", show_score=true,
+             select=("media" if items else none)) }}
+  {% if items %}{{ act.trash_submit(prefix, "blur") }}{% endif %}
+</form>
+
+{{ ui.pager(prefix ~ "/blur", "", offset, limit, total) }}
+
+{% if series %}
+<h2>Серии кадров ({{ series | length }})</h2>
+<div class="grid">
+  {% for row in series %}
+  <a class="cell" href="{{ prefix }}/media/{{ row.best_media_id }}">
+    {%- if row.cache_key %}
+    <img src="{{ prefix }}/thumb/{{ row.best_media_id }}" alt="" loading="lazy">
+    {%- else %}
+    <div class="empty">нет миниатюры</div>
+    {%- endif %}
+    <span class="badge">серия из {{ row.member_count }}</span>
+    <span class="muted">{{ row.camera_model or "—" }}, лучший
+      {{ "выбран вручную" if row.best_source == "manual" else "по оценке" }}</span>
+  </a>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

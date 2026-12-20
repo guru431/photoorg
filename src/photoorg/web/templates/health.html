@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Здоровье архива</h2>
+<p class="muted">
+  Готовность системы четырьмя группами. У каждой карточки — серьёзность, когда
+  это проверялось и ровно одно следующее действие. Карточки с пометкой «снимок
+  doctor» показывают результат последнего запуска <code>photoorg doctor</code>,
+  а не состояние прямо сейчас: BitLocker, права и контрольные суммы моделей
+  считаются десятками секунд, и на открытии страницы этого делать нельзя.
+</p>
+
+<p class="notice">
+  Итог: {{ summary["ok"] }} в порядке, {{ summary["warn"] }} внимание,
+  {{ summary["fail"] }} отказ, {{ summary["unknown"] }} не проверялось.
+  {% if worst == "fail" %}Есть отказ — до его устранения необратимые операции
+  выполнять нельзя.{% elif worst == "unknown" %}Часть проверок не выполнялась:
+  «не смотрели» — это не «всё хорошо».{% endif %}
+</p>
+
+{% for key, title, cards in groups %}
+{% if cards %}
+<h3>{{ title }}</h3>
+<div class="health-grid">
+  {% for card in cards %}
+  <article class="health-card is-{{ card.status }}">
+    <header>
+      <span class="health-mark">{{ statuses[card.status] }}</span>
+      <b>{{ card.title }}</b>
+    </header>
+    <p>{{ card.summary }}</p>
+    <footer class="muted">
+      {% if card.checked_at %}проверено {{ card.checked_at[:16] | replace("T", " ") }}
+      {%- else %}не проверялось{% endif %}
+      {%- if card.source == "snapshot" %} · снимок doctor{% endif %}
+      {% if card.action %}<br>Следующее действие: <code>{{ card.action }}</code>{% endif %}
+    </footer>
+  </article>
+  {% endfor %}
+</div>
+{% endif %}
+{% endfor %}
+
+<p class="muted">
+  Кнопок «починить» здесь нет намеренно. Пересчёт производных — это минуты и
+  часы, очереди задач в проекте нет по решению, а половина проверок требует
+  прав администратора, которых у веб-процесса нет и быть не должно. Подробности
+  по каждой области — <a href="{{ prefix }}/deps">зависимости</a>,
+  <a href="{{ prefix }}/errors">ошибки</a>,
+  <a href="{{ prefix }}/trash">корзина</a>.
+</p>
+{% endblock %}

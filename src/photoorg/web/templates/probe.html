@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>{% if origin %}Похожие на лицо {{ origin }}{% else %}Поиск лица по образцу{% endif %}</h2>
+
+{% if problem %}
+<p class="notice">{{ problem }}</p>
+{% endif %}
+
+{% if not origin %}
+<form method="post" action="{{ prefix }}/faces/probe" enctype="multipart/form-data">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="file" name="photo" accept="image/jpeg" required>
+  <button type="submit">Найти</button>
+</form>
+<p class="muted">
+  Загруженная фотография не сохраняется нигде: ни на диск, даже временно, ни в
+  базу. Эмбеддинг считается в памяти, вырезка ниже живёт ровно один ответ, а в
+  журнал попадает только факт поиска — без имени файла и без сходств.
+  Формат — JPEG, он проверяется по содержимому; потолок 30 МБ.
+</p>
+{% endif %}
+
+{% if result %}
+  {% if result.faces_found %}
+  <div class="card">
+    {% if result.crop %}<img src="{{ result.crop }}" alt="лицо из образца"
+                             style="max-width:200px">{% endif %}
+    <div>
+      <p>Лиц на образце: {{ result.faces_found }}{% if result.faces_found > 1 %}
+        — взято самое крупное{% endif %}.</p>
+      <p class="muted">
+        Пригодность лица образца: {{ result.quality_bin }}. Лицо нижнего бина
+        даёт высокое сходство случайно чаще, чем по делу — к находкам по такому
+        образцу стоит относиться как к списку для просмотра, а не как к ответу.
+      </p>
+    </div>
+  </div>
+  {% else %}
+  <p class="notice">
+    На фотографии не найдено ни одного лица. Это ответ детектора, а не отказ
+    поиска: попробуйте кадр, где лицо крупнее и повёрнуто к камере.
+  </p>
+  {% endif %}
+{% endif %}
+
+{% if matches %}
+<h2>Найдено: {{ matches|length }}</h2>
+<p class="muted">
+  Сходство — это число, а не имя. Чтобы оно стало именем, откройте кадр и
+  подтвердите лицо: поиск сам ничего не решает и ничего не записывает.
+</p>
+<div class="faces">
+  {% for row in matches %}
+  <figure>
+    {% if row.crop_key %}
+    <img src="{{ prefix }}/facecrop/{{ row.face_id }}" alt="" loading="lazy">
+    {% else %}
+    <div class="empty">вырезка не сохранена</div>
+    {% endif %}
+    <figcaption>
+      {{ "%.3f"|format(row.similarity) }} · {{ row.quality_bin }}<br>
+      {# Срез — только для ISO-даты. Общий с запасным текстом он обрубал его до
+         «дата неизв». #}
+      {% if row.taken_at %}{{ row.taken_at[:10] }}
+      {%- else %}дата неизвестна{% endif %}<br>
+      <a href="{{ prefix }}/media/{{ row.media_id }}">кадр</a> ·
+      <a href="{{ prefix }}/faces/similar/{{ row.face_id }}">похожие</a>
+      {% if row.decision == "confirmed" %}
+      <br><span class="pill">{{ row.decided_name or "подтверждено" }}</span>
+      {% elif row.decision == "not-in-directory" %}
+      <br><span class="pill">нет в справочнике</span>
+      {% endif %}
+    </figcaption>
+  </figure>
+  {% endfor %}
+</div>
+{% elif origin %}
+<p class="notice">Похожих лиц не найдено.</p>
+{% endif %}
+{% endblock %}

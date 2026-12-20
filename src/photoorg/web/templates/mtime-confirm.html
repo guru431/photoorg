@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Дата съёмки из времени файла</h2>
+{% if problem %}<p class="notice">{{ problem }}</p>{% endif %}
+<p>Время изменения файла может быть временем синхронизации. Подтверждение
+  создаст обратимую коррекцию в каталоге.</p>
+<p>Подходит кадров: {{ rows | length }} из {{ chosen | length }}.</p>
+{% if rows %}
+<table>
+  <tr><th>кадр</th><th>действующая дата</th><th>предлагаемая дата</th></tr>
+  {% for row in rows %}
+  <tr><td><a href="{{ prefix }}/media/{{ row.id }}">{{ row.rel_path }}</a></td>
+    <td>{{ row.effective_at or "—" }}</td><td>{{ row.proposed }}</td></tr>
+  {% endfor %}
+</table>
+<form method="post" action="{{ prefix }}/dates/from-mtime">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ origin }}">
+  <input type="hidden" name="snapshot" value="{{ snapshot }}">
+  <input type="hidden" name="signature" value="{{ signature }}">
+  {% for id in chosen %}<input type="hidden" name="media" value="{{ id }}">{% endfor %}
+  <button>Подтвердить коррекцию</button>
+</form>
+{% endif %}
+<p><a href="{{ origin }}">Вернуться</a></p>
+{% endblock %}

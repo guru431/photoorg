@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Значимость кадров</h2>
+<p class="muted">
+  Кадр малозначим, если на нём есть лица и ни одно из них не принадлежит человеку
+  из близкого круга. Кадры без лиц под правило не попадают вовсе, а кадр, где
+  решено не каждое лицо, к удалению не предлагается никогда — предположение
+  системы основанием не становится.
+</p>
+
+<div class="tiles">
+  {% for name in verdicts %}
+  <div class="tile">
+    <div class="value">
+      <a href="{{ prefix }}/significance?verdict={{ name }}">{{ counts[name] }}</a>
+    </div>
+    <div class="title">{{ name }}</div>
+    <div class="muted">{{ titles[name] }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+{% if not counts.circle %}
+<p class="notice">
+  Близкий круг пуст, поэтому кандидатов нет и быть не может: «никого из круга»
+  нельзя утверждать, пока круг не назван. Отметьте своих на странице
+  <a href="{{ root }}/people">Люди</a> — до этого числа выше говорят только о том, сколько
+  лиц уже разобрано.
+</p>
+{% else %}
+<p class="muted">
+  В близком круге: {% for row in circle %}{{ row.name }}{% if not loop.last %},
+  {% endif %}{% endfor %}. Кандидаты весят
+  {{ (freeable / 1048576) | round(1) }} МБ — число справочное, в решение оно не
+  входит.
+</p>
+{% endif %}
+
+<h2>{{ titles[verdict] }} — {{ counts[verdict] }} кадров</h2>
+
+{% if not frames %}
+<p class="muted">
+  {% if verdict == "no-circle" and not counts.circle %}
+  Список не показывается, пока круг не назван: в этом состоянии кадры есть, но
+  оно означает сейчас только «по каждому лицу высказались». Перечислить их как
+  кандидатов значило бы предложить удалить кадры людей, которых только что
+  разметили.
+  {% elif verdict == "no-circle" %}
+  Кандидатов нет. Это не значит «лишнего нет»: пока по кадру не высказались о
+  каждом лице, он остаётся в состоянии «решение принято не по каждому лицу».
+  {% else %}
+  В этом состоянии кадров нет.
+  {% endif %}
+</p>
+{% else %}
+
+{% if verdict == "no-circle" and trash_enabled and counts.circle %}
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <input type="hidden" name="origin" value="{{ prefix }}/significance?verdict={{ verdict }}">
+{% endif %}
+
+<div class="faces">
+  {% for row in frames %}
+  <figure>
+    {% if verdict == "no-circle" and trash_enabled and counts.circle %}
+    <label><input type="checkbox" name="media" value="{{ row.id }}"> выбрать</label>
+    {% endif %}
+    <a href="{{ prefix }}/media/{{ row.id }}">
+      {% if row.cache_key %}
+      <img src="{{ prefix }}/thumb/{{ row.id }}" alt="" loading="lazy">
+      {% else %}
+      <div class="empty">миниатюры нет</div>
+      {% endif %}
+    </a>
+    <figcaption>
+      {{ row.taken_at[:10] if row.taken_at else "дата неизвестна" }}<br>
+      лиц {{ row.faces }}, решено {{ row.decided_faces }}
+      {%- if row.circle_faces %}, из круга {{ row.circle_faces }}{% endif %}
+      {%- if row.circle_suggested %}<br>
+      <span class="pill">предполагается свой: {{ row.circle_suggested }}</span>
+      {%- endif %}
+    </figcaption>
+  </figure>
+  {% endfor %}
+</div>
+
+{% if verdict == "no-circle" and trash_enabled and counts.circle %}
+  <p class="muted">
+    Кнопка ведёт на страницу подтверждения — она называет, что произойдёт с
+    файлом и с репликами синхронизации. Удаление по значимости отказывает, если
+    среди выбранных окажется кадр с нерешёнными лицами: между открытием списка и
+    нажатием кнопки решение могло измениться в соседней вкладке.
+  </p>
+  <button type="submit">В корзину</button>
+</form>
+{% elif verdict == "no-circle" and not counts.circle %}
+<p class="notice">
+  Удаление отсюда отклоняется, пока близкий круг пуст: «на кадре никого из
+  своих» — утверждение, которое нечем проверить, если не сказано, кто свои.
+</p>
+{% elif verdict == "no-circle" %}
+<p class="notice">
+  Корзина не настроена (<code>[trash].path</code>), поэтому удалять отсюда
+  нечем: удаления мимо корзины в приложении не существует.
+</p>
+{% endif %}
+
+{% if offset or frames|length == limit %}
+<p>
+  {% if offset %}
+  <a href="{{ prefix }}/significance?verdict={{ verdict }}&amp;offset={{ [0, offset - limit] | max }}">← предыдущие</a>
+  {% endif %}
+  {% if frames|length == limit %}
+  <a href="{{ prefix }}/significance?verdict={{ verdict }}&offset={{ offset + limit }}">следующие →</a>
+  {% endif %}
+</p>
+{% endif %}
+{% endif %}
+{% endblock %}

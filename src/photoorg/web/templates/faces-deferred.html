@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Отложенные лица ({{ items | length }})</h2>
+<p><a href="{{ prefix }}/faces/queue">Вернуться к очереди</a></p>
+<p class="muted">Отсрочка не меняет ответ о личности. Дата возврата считается в UTC;
+  после неё задание снова доступно. Потерянную привязку нужно проверить по кадру.</p>
+{% for row in items %}
+<article>
+  <p><a href="{{ prefix }}/media/{{ row.media_id }}">{{ row.rel_path }}</a> ·
+    {% if row.face_id is none %}<b>привязка потеряна</b>
+    {% elif row.until_at and row.until_at <= now %}срок наступил — снова в очереди
+    {% else %}отложено{% if row.until_at %} до {{ row.until_at }}{% endif %}{% endif %}
+  </p>
+  {% if row.reason %}<p>{{ row.reason }}</p>{% endif %}
+  <form method="post" action="{{ prefix }}/face/resume">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="deferred" value="{{ row.id }}">
+    <button>отменить отсрочку</button>
+  </form>
+</article>
+{% else %}<p class="muted">Отложенных лиц нет.</p>{% endfor %}
+{% endblock %}

@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>{{ place.name }}</h2>
+{% set geocoded = [place.city, place.region, place.country] | select | join(", ") %}
+<p class="muted">
+  {{ "ручное" if place.kind == "manual" else "вычисленное кластеризацией" }},
+  {{ place.member_count }} фотографий, центр
+  {{ "%.5f" | format(place.center_lat) }}, {{ "%.5f" | format(place.center_lon) }},
+  радиус {{ "%.0f" | format(place.radius_m) }} м
+  {%- if geocoded %}. Ближайший населённый пункт: {{ geocoded }}{% endif %}
+</p>
+
+{% if not place.active %}
+<div class="notice">
+  Место слито в #{{ place.merged_into }}. Строка сохранена, чтобы повторная
+  кластеризация не создала его заново.
+</div>
+{% endif %}
+
+<form method="post" action="{{ prefix }}/place/rename">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="id" value="{{ place.id }}">
+  <input type="text" name="name" value="{{ place.name }}" required>
+  <button>Переименовать</button>
+</form>
+<form method="post" action="{{ prefix }}/place/radius">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="id" value="{{ place.id }}">
+  <input type="text" name="radius" value="{{ "%.0f" | format(place.radius_m) }}"
+         required style="min-width:110px">
+  <button>Изменить радиус</button>
+</form>
+<form method="post" action="{{ prefix }}/place/merge">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="source" value="{{ place.id }}">
+  <input type="text" name="target" placeholder="id места-приёмника" required
+         style="min-width:150px">
+  <button>Слить в другое место</button>
+</form>
+<form method="post" action="{{ prefix }}/place/split">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="id" value="{{ place.id }}">
+  <input type="text" name="eps" placeholder="радиус соседства, м" value="50"
+         style="min-width:150px">
+  <button>Разделить</button>
+</form>
+
+{{ ui.grid(items, prefix, empty="В этом месте нет фотографий") }}
+{% endblock %}

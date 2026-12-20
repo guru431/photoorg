@@ -1,0 +1,190 @@
+{# Быстрая сессия разметки.
+
+   Карточки — обычные формы с обычными кнопками. Скрипт добавляет к ним фокус и
+   горячие клавиши; без него страница работает так же, только медленнее.
+   Накопленного скрытого autosave нет: каждое подтверждение уходит отдельным
+   запросом с CSRF и сразу видно в журнале справа. #}
+{% extends "base.html" %}
+{% import "_faces.html" as fc %}
+{% block main %}
+<div class="session" data-session>
+<div class="session-main">
+
+<h2>Сессия разметки: {{ kinds[kind] }}</h2>
+<p class="muted">
+  {% for value, label in kinds.items() %}
+  {%- if value == kind %}<b>{{ label }}</b>{% else %}<a
+     href="{{ prefix }}/session?kind={{ value }}">{{ label }}</a>{% endif %}
+  {%- if not loop.last %} · {% endif %}{% endfor %}
+</p>
+
+<p class="notice" data-help hidden>
+  <b>j</b> / <b>k</b> — следующая и предыдущая карточка,
+  <b>Enter</b> — главный ответ, <b>n</b> — второй ответ,
+  <b>s</b> — пропустить, <b>u</b> — отменить последний пакет.
+  Пропуск ничего не отправляет и нигде не запоминается: карточка остаётся в
+  очереди. Подтвердить лицо, не выбрав имени, нельзя — <b>Enter</b> на пустом
+  списке не делает ничего.
+</p>
+
+<p>Сделано за сессию: <b>{{ done }}</b>. Осталось заданий этого вида:
+  {{ remaining }}. Карточка <span data-position>{{ 1 if items else 0 }} из
+  {{ items | length }}</span>.</p>
+
+{% if not items %}
+<p class="muted">Заданий этого вида нет.</p>
+{% endif %}
+
+{% for row in items %}
+
+{% if kind == "faces" %}
+<article class="session-card" data-card>
+  <div class="session-shot">{{ fc.picture(prefix, row) }}</div>
+  <div>
+    <p>
+      <a href="{{ prefix }}/media/{{ row.media_id }}">{{
+        row.rel_path.replace("/", "\\").rsplit("\\", 1)[-1] }}</a>
+      <span class="muted">{{ (row.taken_at or "")[:10] }} ·
+        {{ row.quality_bin or "?" }}
+        {%- if row.age is not none %} · на вид ~{{ row.age | round | int }}
+        {%- endif %}</span>
+    </p>
+    <p class="muted">
+      {%- if row.suggested_name %}ближе всех {{ row.suggested_name }}
+      {{ "%.2f" | format(row.similarity or 0) }} — ниже порога
+      {%- elif row.cluster_name %}кластер похож на {{ row.cluster_name }}
+      {%- else %}ни на кого не похоже{% endif -%}
+    </p>
+    <form method="post" action="{{ prefix }}/session/decide">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="kind" value="faces">
+      <input type="hidden" name="done" value="{{ done }}">
+      <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
+      <select name="person">
+        <option value="">— кто это? —</option>
+        {%- for person in row.candidates %}
+        <option value="{{ person.id }}">
+          {{ person.name }}</option>
+        {%- endfor %}
+      </select>
+      <button name="action" value="confirm" data-primary>это он (Enter)</button>
+      <button name="action" value="not-in-directory">чужой (n)</button>
+    </form>
+    <p class="muted" data-needs-choice hidden>Сначала выберите имя: подтвердить
+      «кого-нибудь» нельзя.</p>
+    <details><summary>Отложить надолго</summary>
+      <form method="post" action="{{ prefix }}/face/defer">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
+        <input name="reason" maxlength="1000" placeholder="причина" aria-label="Причина отсрочки">
+        <label>Вернуть в очередь (UTC) <input type="date" name="until"></label>
+        <button>отложить</button>
+      </form>
+    </details>
+  </div>
+</article>
+{% endif %}
+
+{% if kind == "geo" %}
+<article class="session-card" data-card>
+  <div>
+    <p><b>{{ row.group_key }}</b>
+      <span class="muted">кадров {{ row.frames }}, неопределённость
+        {{ "%.0f" | format(row.best_m or 0) }}–{{ "%.0f" | format(row.worst_m or 0) }} м</span></p>
+    <p class="muted">
+      Координата подобрана по треку — это предположение, а не показания
+      приёмника. <a href="{{ prefix }}/geo/group?key={{ row.group_key | urlencode }}">
+        посмотреть съёмку на карте</a>
+</p>
+    <form method="post" action="{{ prefix }}/session/decide">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="kind" value="geo">
+      <input type="hidden" name="done" value="{{ done }}">
+      <input type="hidden" name="key" value="{{ row.group_key }}">
+      <input type="hidden" name="revision" value="{{ row.revision }}">
+      <button name="action" value="confirm" data-primary>принять (Enter)</button>
+      <button name="action" value="reject">отклонить (n)</button>
+    </form>
+  </div>
+</article>
+{% endif %}
+
+{% if kind == "series" %}
+<article class="session-card" data-card>
+  <div>
+    <p><b>Серия {{ row.id }}</b>
+      <span class="muted">{{ row.member_count }} кадров,
+        {{ (row.started_at or "")[:10] }}, {{ row.camera_model or "камера неизвестна" }};
+        лучший выбран расчётом</span></p>
+    <form method="post" action="{{ prefix }}/session/decide">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="kind" value="series">
+      <input type="hidden" name="done" value="{{ done }}">
+      <input type="hidden" name="series" value="{{ row.id }}">
+      <select name="media">
+        <option value="">— какой кадр лучший? —</option>
+        {%- for member in row.members %}
+        <option value="{{ member.media_id }}"
+                {%- if member.media_id == row.best_media_id %} selected{% endif %}>
+          #{{ member.rank }} — оценка {{ "%+.2f" | format(member.score)
+                                         if member.score is not none else "—" }}
+          {%- if member.media_id == row.best_media_id %} (сейчас){% endif %}</option>
+        {%- endfor %}
+      </select>
+      <button name="action" value="best" data-primary>это лучший (Enter)</button>
+    </form>
+    <div class="series">
+      {% for member in row.members[:8] %}
+      <a href="{{ prefix }}/media/{{ member.media_id }}">
+        {%- if member.cache_key %}
+        <img src="{{ prefix }}/thumb/{{ member.media_id }}" alt="" loading="lazy"
+             class="{{ 'best' if member.media_id == row.best_media_id }}">
+        {%- else %}<span class="empty">нет</span>{% endif -%}
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+</article>
+{% endif %}
+
+{% endfor %}
+</div>
+
+<aside class="session-side">
+  <h3>Последние действия</h3>
+  {% if undo_batch %}
+  <form method="post" action="{{ prefix }}/session/decide" data-undo>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="kind" value="{{ kind }}">
+    <input type="hidden" name="done" value="{{ done }}">
+    <input type="hidden" name="action" value="undo">
+    <input type="hidden" name="batch" value="{{ undo_batch }}">
+    <button>Отменить последний пакет (u)</button>
+  </form>
+  <p class="muted">
+    Отменяется целиком и только если после него те же лица никто не трогал:
+    частичная отмена вернула бы часть прежних решений и молча оставила поверх
+    них более поздние.
+  </p>
+  {% endif %}
+  {% if journal %}
+  <ol class="session-log">
+    {% for row in journal %}
+    <li>
+      <b>{{ titles.get(row.action, row.action) }}</b><br>
+      <span class="muted">{{ row.created_at[:19] | replace("T", " ") }} ·
+        {{ row.author }}</span>
+    </li>
+    {% endfor %}
+  </ol>
+  <p class="muted"><a href="{{ prefix }}/history">вся история решений</a></p>
+  {% else %}
+  <p class="muted">Решений пока нет.</p>
+  {% endif %}
+</aside>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ root }}/static/session.js"></script>
+{% endblock %}

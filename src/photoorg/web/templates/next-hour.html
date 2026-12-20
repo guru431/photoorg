@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Что делать в ближайшие {{ plan.minutes }} минут</h2>
+
+<p class="muted">
+  Порядок — по числу кадров, которые получат решение, на секунду просмотра.
+  Время здесь оценка, а не замер: ручной разметки по архиву ещё не было, и
+  замерять пока нечего. Ни одно предложение ничего не делает само — очередь
+  доводит до экрана решения и останавливается.
+</p>
+
+<form method="get" action="{{ prefix }}/next">
+  <label>Бюджет:
+    <select name="minutes">
+      {% for value in minutes_options %}
+      <option value="{{ value }}"{% if value == plan.minutes %} selected{% endif %}>
+        {{ value }} минут</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Фокус:
+    <select name="focus">
+      {% for value, title in focus_options %}
+      <option value="{{ value }}"{% if value == plan.focus %} selected{% endif %}>
+        {{ title }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button>Показать</button>
+</form>
+
+{% for text in plan.blocked %}
+<p class="notice">{{ text }}</p>
+{% endfor %}
+
+<div class="tiles">
+  <div class="tile"><div class="value">{{ plan.frames }}</div>
+    <div class="title">кадров получат решение</div>
+    <div class="muted">если пройти список целиком</div>
+  </div>
+  <div class="tile"><div class="value">{{ plan.seconds | seconds }}</div>
+    <div class="title">оценка просмотра</div>
+    <div class="muted">из бюджета {{ plan.minutes }} мин</div>
+  </div>
+  <div class="tile"><div class="value">{{ plan.tasks | length }}</div>
+    <div class="title">предложений</div>
+    <div class="muted">рассмотрено {{ plan.considered }}</div>
+  </div>
+  {% if plan.bytes_freed %}
+  <div class="tile"><div class="value">{{ plan.bytes_freed | bytes }}</div>
+    <div class="title">можно освободить</div>
+    <div class="muted">в приоритет не входит</div>
+  </div>
+  {% endif %}
+</div>
+
+{% if not plan.tasks %}
+<p class="notice">
+  Предлагать нечего. Либо работа этого вида закончилась, либо её ещё не из чего
+  собрать: кластеры строит <code>photoorg faces cluster</code>, кандидаты
+  координат — <code>photoorg geo candidates</code>, группы копий —
+  <code>photoorg dups scan</code>.
+</p>
+{% else %}
+<table>
+  <tr><th></th><th>работа</th><th>отдача</th><th>из чего это следует</th></tr>
+  {% for task in plan.tasks %}
+  <tr>
+    <td>
+      {% if task.thumb %}
+      <a href="{{ prefix }}{{ task.url }}"><img src="{{ prefix }}{{ task.thumb }}"
+         alt="" width="72" height="54" loading="lazy"
+         style="object-fit:cover;border-radius:3px"></a>
+      {% endif %}
+    </td>
+    <td>
+      <a href="{{ prefix }}{{ task.url }}">{{ task.title }}</a><br>
+      <span class="muted">{{ kind_titles[task.kind] }}</span>
+    </td>
+    <td>
+      <b>{{ task.frames }}</b> кадров<br>
+      <span class="muted">≈{{ task.seconds | seconds }} · {{ "%.2f" | format(task.priority) }} кадра/с</span>
+    </td>
+    <td class="muted">
+      {% for reason in task.reasons %}{{ reason }}{% if not loop.last %}<br>{% endif %}{% endfor %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Сколько работы осталось всего</h2>
+<p class="muted">
+  Очередь показывает горсть предложений из тысяч. Ниже — весь объём, чтобы
+  короткий список не читался как «дел почти не осталось».
+</p>
+<table>
+  <tr><th>вид</th><th>единиц</th><th>кадров</th><th></th></tr>
+  <tr><td><a href="{{ prefix }}/faces/clusters">кластеры лиц</a></td>
+      <td>{{ plan.totals[kinds.cluster].items }}</td>
+      <td>{{ plan.totals[kinds.cluster].frames }}</td>
+      <td class="muted">кадров с лицами без человеческого решения</td></tr>
+  <tr><td><a href="{{ prefix }}/geo/candidates">съёмки без координат</a></td>
+      <td>{{ plan.totals[kinds.geo].items }}</td>
+      <td>{{ plan.totals[kinds.geo].frames }}</td>
+      <td class="muted">кандидаты по треку, ждут подтверждения</td></tr>
+  <tr><td><a href="{{ prefix }}/dups">группы точных копий</a></td>
+      <td>{{ plan.totals[kinds.copies].items }}</td>
+      <td>{{ plan.totals[kinds.copies].frames }}</td>
+      <td class="muted">лишних файлов, {{ plan.totals[kinds.copies].bytes_freed | bytes }} места</td></tr>
+  <tr><td><a href="{{ prefix }}/blur">серии без выбранного кадра</a></td>
+      <td>{{ plan.totals[kinds.series].items }}</td>
+      <td>{{ plan.totals[kinds.series].frames }}</td>
+      <td class="muted">лучший кадр выбран оценкой, а не человеком</td></tr>
+</table>
+
+<h2>Сделано за сутки</h2>
+<p class="muted">
+  Итог считается по журналу решений, а не по нажатиям. Чего в журнале нет, того
+  нет и здесь.
+</p>
+<div class="tiles">
+  <div class="tile"><div class="value">{{ done.faces }}</div>
+    <div class="title">решений о лицах</div>
+    <div class="muted">подтверждено, отклонено, «нет в справочнике»</div>
+  </div>
+  <div class="tile"><div class="value">{{ done.people }}</div>
+    <div class="title">людей заведено</div>
+    <div class="muted">справочник общий на все архивы</div>
+  </div>
+  <div class="tile"><div class="value">{{ done.geo_frames }}</div>
+    <div class="title">кадров получили координату</div>
+    <div class="muted">решений о местах: {{ done.geo }}</div>
+  </div>
+  <div class="tile"><div class="value">{{ done.series }}</div>
+    <div class="title">серий разобрано</div>
+    <div class="muted">пакетов в корзину: {{ done.trash }}</div>
+  </div>
+</div>
+{% endblock %}

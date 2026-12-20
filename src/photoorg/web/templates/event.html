@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>{{ name }}</h2>
+{# Список событий считает только файлы самой папки, страница — с подпапками:
+   при расхождении названы оба числа, иначе они спорили бы без объяснения. #}
+<p class="muted">{{ rel_dir }} —
+  {% if stats.own_files != stats.files %}в самой папке {{ stats.own_files }} файлов,
+  с подпапками {{ stats.files }}{% else %}{{ stats.files }} файлов{% endif %},
+  {{ (stats.first_at or "")[:10] }} … {{ (stats.last_at or "")[:10] }}</p>
+
+<form method="post" action="{{ prefix }}/event/rename">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="dir" value="{{ rel_dir }}">
+  <input type="text" name="name" value="{{ name }}" required>
+  <button>Переименовать событие</button>
+</form>
+
+<form method="post" action="{{ prefix }}/event/date-shift">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="dir" value="{{ rel_dir }}">
+  <input type="text" name="offset" placeholder="+1:00:00" required
+         style="min-width:120px">
+  <input type="text" name="reason" placeholder="причина">
+  <button>Сдвинуть дату всей папки</button>
+</form>
+
+{# Ручная привязка папки целиком — единственный путь для 2004–2010 годов. #}
+<form method="post" action="{{ prefix }}/geo/place-event">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="dir" value="{{ rel_dir }}">
+  <input type="text" name="lat" placeholder="широта" required style="min-width:120px">
+  <input type="text" name="lon" placeholder="долгота" required style="min-width:120px">
+  <input type="text" name="radius" placeholder="точность, м" value="500"
+         style="min-width:120px">
+  <button>Привязать всю папку вручную</button>
+</form>
+<p class="muted">
+  Координата будет проставлена кадрам папки, у которых её нет, с источником
+  «вручную» и заявленной точностью — это радиус места, а не точка.
+</p>
+
+{% if overrides %}
+<h2>Действующие коррекции даты</h2>
+{% for row in overrides %}
+<div class="row">
+  <span>{{ "сдвиг %+d с" | format(row.seconds) if row.kind == "shift"
+           else "замена на " ~ row.value }}, поставлена
+    {{ (row.created_at or "")[:19] }}</span>
+  <form method="post" action="{{ prefix }}/override/revoke" style="margin:0">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="id" value="{{ row.id }}">
+    <button>Отменить</button>
+  </form>
+</div>
+{% endfor %}
+{% endif %}
+
+{{ ui.sort_switch(prefix ~ "/event?dir=" ~ (rel_dir | urlencode), sort, sort_choices) }}
+{{ ui.grid(items, prefix, empty="В папке нет проиндексированных файлов",
+           show_score=(sort == "blur")) }}
+{% endblock %}

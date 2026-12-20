@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>Удалить {{ frames | length }} кадров в корзину</h2>
+{% if preview_changed %}
+<p class="notice">Состав, версии файлов или предупреждения изменились. Проверьте этот предпросмотр перед подтверждением.</p>
+{% endif %}
+
+<p class="notice">
+  Файлы уедут из архива в <code>{{ trash_root }}</code>. Архив синхронизируется
+  Syncthing и Resilio: для них это выглядит как удаление, и оно разойдётся по
+  всем узлам за минуты. Версионирование на принимающей стороне не подтверждено —
+  проверьте <code>photoorg doctor</code>. Вернуть файл отсюда можно, вернуть его
+  на реплике без хранения версий — нет.
+</p>
+
+{% for problem in problems %}
+<p class="notice">{{ problem.text }}</p>
+{% endfor %}
+
+<div class="grid">
+  {% for row in frames %}
+  <a class="cell" href="{{ prefix }}/media/{{ row.id }}">
+    {% if row.cache_key %}
+    <img src="{{ prefix }}/thumb/{{ row.id }}" alt="" loading="lazy">
+    {% else %}
+    <div class="empty">миниатюры ещё нет</div>
+    {% endif %}
+    <span>{{ row.rel_path }}</span>
+  </a>
+  {% endfor %}
+</div>
+
+{% if blocked %}
+<p class="notice">
+  Это препятствие не снимается отметкой: оно описывает не выбор человека, а
+  потерю содержимого. Вернитесь и снимите отметку с части кадров.
+</p>
+<p><a href="{{ origin }}">← вернуться к выбору</a></p>
+{% else %}
+<form method="post" action="{{ prefix }}/trash/send">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="confirm" value="1">
+  <input type="hidden" name="preview_signature" value="{{ preview_signature }}">
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <input type="hidden" name="origin" value="{{ origin }}">
+  {% for media_id in media %}
+  <input type="hidden" name="media" value="{{ media_id }}">
+  {% endfor %}
+  {% if "large" in waivers %}
+  <label><input type="checkbox" name="large" value="1" required>
+    согласен на пакет больше предела</label>
+  {% endif %}
+  {% if "preferred" in waivers %}
+  <label><input type="checkbox" name="preferred" value="1" required>
+    переопределяю выбор лучших копий и кадров</label>
+  {% endif %}
+  <button>Удалить в корзину</button>
+  <a href="{{ origin }}">отмена</a>
+</form>
+{% endif %}
+{% endblock %}

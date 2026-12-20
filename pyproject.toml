@@ -1,0 +1,77 @@
+[project]
+name = "photoorg"
+version = "0.1.0"
+description = "Локальная индексация и организация личного фотоархива"
+requires-python = ">=3.14"
+dependencies = [
+    "pillow>=12.3,<13",
+    "numpy>=2.5,<3",
+    "opencv-python-headless>=5.0,<6",
+    "onnxruntime>=1.28,<2",
+    "fastapi>=0.136,<1",
+    "uvicorn>=0.40,<1",
+    "jinja2>=3.1,<4",
+    "httpx>=0.28,<1",
+    # Нижняя граница — не вкусовщина: в 0.0.22 шесть действующих advisory на
+    # разбор multipart (CPU/memory DoS парсера), полный набор закрыт в 0.0.31.
+    "python-multipart>=0.0.31,<0.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.1,<10", "pytest-timeout>=2.4,<3", "ruff>=0.15.10,<0.16"]
+
+[project.scripts]
+photoorg = "photoorg.cli:main"
+
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+# Шаблоны, стиль и скрипты интерфейса — часть пакета, а не сопутствующие файлы.
+# Без этого установка колесом (не editable) даёт работающий импорт и пустой
+# каталог templates: интерфейс падает на первой же странице, а причина выглядит
+# как дефект кода. Скрипты — тот же случай, но тише: Leaflet вендорится файлом,
+# и без `*.js` карта молча перестаёт работать, а страница остаётся живой.
+# `*.txt` — лицензия вендоренного Leaflet: она обязана ехать рядом с ним.
+[tool.setuptools.package-data]
+photoorg = ["web/templates/*.html", "web/static/*.css", "web/static/*.js",
+            "web/static/*.txt", "web/static/*.svg"]
+
+[tool.ruff]
+# Барьер намеренно узкий: включены только правила, каждое нарушение которых —
+# дефект, а не вкусовщина. Шумные наборы (стиль, сложность) добавляются лишь
+# после отдельной калибровки — иначе barrier начинают обходить целиком.
+target-version = "py314"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+# E9   — синтаксис и отступы, ломающие разбор
+# F    — pyflakes: неиспользуемые импорты, неопределённые имена, дубли ключей
+# B904 — потерянная причина исключения: без `from` исходная ошибка исчезает
+#        из traceback, а именно она объясняет отказ
+# Остальной bugbear (B905 `zip(strict=)`, B007 и т.п.) даёт 11 срабатываний на
+# существующем коде и включается только отдельной калибровкой.
+select = ["E9", "F", "B904"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "archive: требует доступа к реальному сетевому архиву",
+    "models: требует загруженных моделей лиц в data/models",
+    "integration: поднимает сервер/базу/ExifTool или опрашивает платформу (медленно)",
+    "manual: запускается руками, в свипе не участвует",
+]
+# Канон «Тесты — единая политика» (~/.claude/CLAUDE.md): голый `pytest` = быстрый
+# набор с бюджетом 60 с. Маркеры `archive`/`models` были объявлены, но ничем не
+# исключались — из-за этого обычный прогон лез на сетевую шару: замер 2026-08-17
+# дал 31 минуту на полный набор, где шесть тестов по реальному архиву стоили
+# 100 с. Полный набор гоняет ClaudeTestSweepFull раз в неделю.
+addopts = "-m 'not integration and not archive and not models and not manual'"
+# pytest-timeout: зависший тест падает за 30 с со стеком, а не держит прогон
+timeout = 30
+# tmp_path — только у упавших тестов: три прогона по умолчанию в pytest-of-<user> забивали C: (2026-10-21)
+tmp_path_retention_policy = "failed"

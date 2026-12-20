@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>История ручных решений</h2>
+<p><a href="{{ prefix }}/recovery">Восстановить разметку из пакета</a></p>
+<p class="muted">
+  Журнал хранит идентификаторы, а не имена: имя подставляется при показе.
+  Пакетная операция помечена общим идентификатором — по нему она отменяется
+  целиком.
+</p>
+
+{% if not items %}
+<p class="muted">Решений пока не было.</p>
+{% else %}
+<table>
+  <tr><th>Когда</th><th>Что</th><th>Объект</th><th>Было</th><th>Стало</th>
+      <th>Пакет</th></tr>
+  {% for row in items %}
+  {% set target = row.person_name or row.place_name or row.rel_path or "" %}
+  <tr>
+    <td class="muted">{{ (row.created_at or "")[:19] }}</td>
+    <td>{{ titles.get(row.action, row.action) }}</td>
+    <td class="muted">
+      {%- if target %}{{ target }}
+      {%- elif row.object_id %}{{ row.object_type }} #{{ row.object_id }}
+      {%- endif -%}
+    </td>
+    <td class="muted">{{ row.old_value or "" }}</td>
+    <td class="muted">{{ row.new_value or "" }}</td>
+    <td class="muted">{{ (row.batch_id or "")[:8] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+
+{# Общее число решений не запрашивается: журнал растёт, а «страница вперёд»
+   нужна ровно тогда, когда текущая заполнена целиком. #}
+{% if offset > 0 or items|length == limit %}
+<p class="muted">
+  {%- if offset > 0 %}<a href="{{ prefix }}/history?offset={{
+    [0, offset - limit] | max }}">← назад</a>{% endif %}
+  {%- if offset > 0 and items|length == limit %} · {% endif %}
+  {%- if items|length == limit %}<a href="{{ prefix }}/history?offset={{
+    offset + limit }}">вперёд →</a>{% endif %}
+</p>
+{% endif %}
+{% endif %}
+{% endblock %}

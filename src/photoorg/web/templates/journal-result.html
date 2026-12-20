@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>{{ title }}</h2>
+<p>Выполнено: {{ completed }}. Осталось проверить: {{ refused }}.</p>
+<table>
+  <tr><th>файл или пакет</th><th>причина</th></tr>
+  {% for path, reason in problems.items() %}
+  <tr><td>{{ path }}</td><td>{{ reason }}</td></tr>
+  {% endfor %}
+</table>
+<p><a href="{{ journal_url }}">Открыть журнал пакета и повторить действие</a></p>
+{% endblock %}

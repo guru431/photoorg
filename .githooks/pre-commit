@@ -1,0 +1,30 @@
+#!/bin/sh
+# Последний рубеж перед попаданием биометрии и путей в историю Git.
+# Включается один раз: git config core.hooksPath .githooks
+set -e
+
+root="$(git rev-parse --show-toplevel)"
+
+if [ -x "$root/.venv/Scripts/python.exe" ]; then
+    py="$root/.venv/Scripts/python.exe"
+elif [ -x "$root/.venv/bin/python" ]; then
+    py="$root/.venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+    py=python
+elif command -v py >/dev/null 2>&1; then
+    py=py
+else
+    echo "pre-commit: интерпретатор Python не найден — проверка не выполнена" >&2
+    exit 1
+fi
+
+"$py" "$root/scripts/check_staged.py"
+
+# Тот же барьер, что и в CI: одна команда, версия Ruff закреплена в dev-зависимостях.
+# Без закреплённой версии результат проверки зависел бы от случайно установленного
+# глобального Ruff.
+if "$py" -m ruff --version >/dev/null 2>&1; then
+    exec "$py" -m ruff check src tests scripts
+fi
+echo "pre-commit: ruff не установлен — выполните pip install -e '.[dev]'" >&2
+exit 1
