@@ -158,3 +158,7 @@ The operational guides are in Russian.
 The source is available for public viewing under the terms in [LICENSE](LICENSE). The [component register](docs/licenses.md) lists third-party licenses and the separate terms for optional InsightFace weights. Model weights are obtained separately.
 
 Place names use [GeoNames](https://www.geonames.org/) data (`cities1000`, `admin1CodesASCII` and `countryInfo`, 2026-08-03 snapshot), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Contributors
+
+[Codex](https://github.com/codex) and [Claude](https://github.com/claude) assist with this project.
