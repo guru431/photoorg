@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from itertools import islice
 from pathlib import Path
 
 # Именно из модуля, а не из пакета: `photoorg.metadata.normalize` — это ещё и
@@ -61,10 +62,6 @@ _ALLOWED = re.compile(r"^[A-Za-zÀ-ÿА-Яа-яЁёЄєІіЇїҐґ0-9 \-'’`.(
 _LATIN_OR_CYRILLIC = re.compile(r"[A-Za-zА-Яа-яЁё]")
 
 _TERM_RE = re.compile(r"[^\w\-]+", re.UNICODE)
-
-# Подстановочные знаки LIKE в имени места, введённом человеком. Без экранирования
-# ввод `%` находил бы все места сразу и выглядел бы как поиск, который сработал.
-_LIKE_SPECIAL = str.maketrans({"\\": "\\\\", "%": "\\%", "_": "\\_"})
 
 SCHEMA = """
 CREATE TABLE geo_features (
@@ -348,14 +345,14 @@ def parse_point(query: str) -> tuple[float, float] | None:
 
 def own_places(conn, query: str, *, limit: int = DEFAULT_LIMIT) -> list[dict]:
     """Свои места по подстроке имени, крупные раньше мелких."""
-    needle = (query or "").strip()
+    needle = (query or "").strip().casefold()
     if not needle:
         return []
     rows = conn.execute(
         "SELECT id, name, center_lat, center_lon, radius_m, member_count "
-        "FROM places WHERE active = 1 AND name LIKE ? ESCAPE '\\' "
-        "ORDER BY member_count DESC, name LIMIT ?",
-        (f"%{needle.translate(_LIKE_SPECIAL)}%", limit)).fetchall()
+        "FROM places WHERE active = 1 ORDER BY member_count DESC, name")
+    # Поиск по Unicode и буквальное совпадение символов %, _ и обратной черты.
+    matches = (row for row in rows if needle in row["name"].casefold())
     return [{
         "kind": KIND_PLACE,
         "place_id": row["id"],
@@ -364,7 +361,7 @@ def own_places(conn, query: str, *, limit: int = DEFAULT_LIMIT) -> list[dict]:
         "lat": row["center_lat"],
         "lon": row["center_lon"],
         "radius_m": row["radius_m"],
-    } for row in rows]
+    } for row in islice(matches, None if limit < 0 else limit)]
 
 
 def search(conn, geodata_dir: Path, query: str, *,

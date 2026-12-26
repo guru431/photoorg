@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 from . import dependencies
 from .metadata.normalize import FILE_SOURCES
+from .review import ACTIVE_OVERRIDES_FOR_MEDIA, SCOPE_MEDIA
 # Словари «код в базе → как это называется по-русски» живут в `web/titles.py`
 # с этапа 7 и там же используются шаблонами. Второй такой словарь здесь означал
 # бы, что «дописано по треку» со временем начнёт называться на карточке и в
@@ -139,22 +140,12 @@ def _exif_date(conn, media_id: int) -> Link:
 
 
 def _corrections(conn, media_id: int, rel_path_key: str) -> list[Link]:
-    """Активные коррекции даты: собственные и папочные.
-
-    Папочные приходится отбирать префиксом на стороне Python — так же, как это
-    делает карточка кадра: `scope_value` хранит начало относительного пути, и
-    сравнение в SQL было бы `LIKE` по неиндексируемому выражению.
-    """
+    """Активные коррекции даты по тому же правилу, что и в карточке кадра."""
     found: list[Link] = []
     for row in conn.execute(
             "SELECT id, scope_type, scope_value, kind, seconds, value, reason, "
-            "author, created_at FROM date_overrides WHERE revoked_at IS NULL "
-            "ORDER BY id"):
-        own = row["scope_type"] == "media" and row["scope_value"] == str(media_id)
-        folder = (row["scope_type"] == "folder"
-                  and rel_path_key.startswith(row["scope_value"]))
-        if not (own or folder):
-            continue
+            "author, created_at " + ACTIVE_OVERRIDES_FOR_MEDIA, (str(media_id), rel_path_key)):
+        own = row["scope_type"] == SCOPE_MEDIA
         if row["kind"] == "shift":
             what = f"сдвиг на {row['seconds']} с"
         else:

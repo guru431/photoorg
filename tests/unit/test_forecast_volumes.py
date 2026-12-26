@@ -10,10 +10,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from photoorg import forecast
+from photoorg import _paths_posix, forecast
 
 LOCAL = Path("C:\\AI\\projects\\photos\\data")
 REMOTE = Path("\\\\fileserver\\dd$\\Shared\\PhotoOrgCache")
@@ -109,3 +110,26 @@ def test_volumes_on_linux_are_mount_points(tmp_path):
     volume = forecast.volume_of(tmp_path / "cache")
     assert volume.startswith("/")
     assert forecast.volume_of(tmp_path / "models") == volume
+
+
+def test_escaped_mount_is_used_in_one_snapshot(tmp_path, monkeypatch):
+    source = tmp_path / "mountinfo"
+    source.write_text(r"42 30 8:1 / /mnt/photo\040backup rw - cifs //test/share rw" + "\n",
+                      encoding="utf-8")
+    read_mount_points = _paths_posix.mount_points
+    reads = []
+
+    def mount_points():
+        reads.append(source)
+        return read_mount_points(source)
+
+    monkeypatch.setattr(forecast, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(forecast.paths, "normalize", lambda path: str(path).replace("\\", "/"))
+    monkeypatch.setattr(_paths_posix, "mount_points", mount_points)
+    estimate = forecast.estimate(1000)
+    result = forecast.by_volume(estimate, database=Path("/data/catalog.sqlite3"),
+                                cache=Path("/data/cache"), models=Path("/data/models"),
+                                backup=Path("/mnt/photo backup/copies"))
+
+    assert {need.volume: need.total for need in result}["/mnt/photo backup"] == estimate.backups
+    assert reads == [source]

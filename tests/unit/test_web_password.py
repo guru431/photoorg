@@ -104,6 +104,14 @@ def test_a_token_session_is_unchanged_by_the_password_mode():
     assert session.password_hash is None
 
 
+def test_session_parser_rejects_fields_outside_the_cookie_format():
+    session = security.Session("x" * 43)
+    now = 1_800_000_000
+    stamp, signature = session.issue(now).split(".")
+    assert not session.matches(f"000{stamp}.{signature}", now)
+    assert not session.matches(f"{stamp}.{'é' * len(signature)}", now)
+
+
 def test_the_session_lasts_a_week_and_stays_in_the_prefix():
     session = security.Session(password_hash=passwords.hash_password("неделя"))
     cookie = session.cookie_header("/photos")

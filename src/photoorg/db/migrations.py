@@ -1708,4 +1708,38 @@ MIGRATIONS: tuple[Migration, ...] = (
               WHERE m.group_id = duplicate_groups.id AND m.distance > 0
           );
     """),
+    # Отсрочка переживает пересоздание детекции, но без самого кадра
+    # её не показать и не пересвязать. Сохраняем id и счётчик старых id:
+    # идентификаторы отсрочек уже записаны в журнале действий.
+    Migration(41, "face-deferrals-media-cascade", """
+        CREATE TABLE face_deferrals_cascade (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_id INTEGER NOT NULL REFERENCES media_files(id) ON DELETE CASCADE,
+            geom_key TEXT NOT NULL,
+            face_id INTEGER REFERENCES face_detections(id) ON DELETE SET NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            until_at TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(media_id, geom_key)
+        );
+        INSERT INTO face_deferrals_cascade
+            (id, media_id, geom_key, face_id, reason, until_at, created_at)
+        SELECT id, media_id, geom_key, face_id, reason, until_at, created_at
+        FROM face_deferrals;
+        DELETE FROM sqlite_sequence WHERE name = 'face_deferrals_cascade';
+        UPDATE sqlite_sequence SET name = 'face_deferrals_cascade' WHERE name = 'face_deferrals';
+        DROP TABLE face_deferrals;
+        ALTER TABLE face_deferrals_cascade RENAME TO face_deferrals;
+        CREATE INDEX idx_face_deferrals_face ON face_deferrals(face_id);
+    """),
+    # Старый откат закрывал пакет, оставляя частично записанные кадры.
+    Migration(42, "exif-reopen-mismatched-rollbacks", """
+        UPDATE exif_write_batches
+        SET status = 'failed', rolled_back_at = NULL
+        WHERE rolled_back_at IS NOT NULL AND kind <> 'file-date'
+          AND EXISTS (
+              SELECT 1 FROM exif_write_items i
+              WHERE i.batch_id = exif_write_batches.batch_id AND i.status = 'mismatched'
+          );
+    """),
 )

@@ -35,6 +35,9 @@
 </table>
 
 <h3>По событиям</h3>
+{% if events_truncated %}
+<p class="muted">Показаны первые {{ events|length }} событий.</p>
+{% endif %}
 <table>
   <tr><th>Событие</th><th>Кадров</th><th>Когда</th></tr>
   {% for row in events %}

@@ -193,12 +193,13 @@ def _rewrite_container_path(index: Path, container: Path) -> None:
         conn.close()
 
 
-def test_a_staging_index_of_another_container_is_discarded(tmp_path, cache, pack):
-    """Отложенный индекс, не описывающий лежащий контейнер, чинить нечего."""
+def test_an_unrecognized_staging_file_is_left_alone(cache, pack):
     staging = tilepack.staging_index(pack.index)
     staging.write_bytes(b"not a database at all")
     assert tilepack._resume_publication(pack.container, pack.index) is False
-    assert not staging.exists()
+    with pytest.raises(tilepack.PackError, match="отложенный индекс"):
+        tilepack.build(cache, pack.container, pack.index, replace=True)
+    assert staging.read_bytes() == b"not a database at all"
 
 
 # --- защита чужого файла --------------------------------------------------------
@@ -222,6 +223,31 @@ def test_leftover_partial_file_is_refused(tmp_path, cache):
     with pytest.raises(tilepack.PackError, match="part"):
         tilepack.build(cache, tmp_path / "pack.bin", tmp_path / "index.sqlite3")
     assert partial.is_file()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_existing_foreign_index_is_never_overwritten(tmp_path, cache, replace):
+    container, index = tmp_path / "pack.bin", tmp_path / "catalog.sqlite3"
+    original = b"catalog contents"
+    index.write_bytes(original)
+    with pytest.raises(tilepack.PackError, match="не является индексом пакета"):
+        tilepack.build(cache, container, index, replace=replace)
+
+    assert index.read_bytes() == original
+    assert not container.exists()
+    assert not tilepack.staging_index(index).exists()
+
+
+def test_recovery_does_not_replace_a_foreign_index(cache, pack):
+    staging = tilepack.staging_index(pack.index)
+    pack.index.rename(staging)
+    original = b"catalog contents"
+    pack.index.write_bytes(original)
+    with pytest.raises(tilepack.PackError, match="не является индексом пакета"):
+        tilepack.build(cache, pack.container, pack.index)
+
+    assert pack.index.read_bytes() == original
+    assert tilepack.recognized(pack.container, staging)
 
 
 def test_rebuilding_own_pack_requires_an_explicit_flag(tmp_path, cache, pack):

@@ -113,8 +113,20 @@ class ExifToolPool:
         self.pool = ThreadPoolExecutor(max_workers=len(self.tools))
 
     def __enter__(self) -> "ExifToolPool":
-        for tool in self.tools:
-            tool.start()
+        attempted = []
+        try:
+            for tool in self.tools:
+                # start() может успеть создать процесс до отказа потока чтения.
+                attempted.append(tool)
+                tool.start()
+        except BaseException as exc:
+            self.pool.shutdown(wait=True)
+            for tool in reversed(attempted):
+                try:
+                    tool.stop()
+                except Exception as cleanup_error:
+                    exc.add_note(f"Не удалось остановить ExifTool: {cleanup_error}")
+            raise
         return self
 
     def __exit__(self, *exc_info) -> None:
@@ -310,8 +322,10 @@ def record_error(conn, *, media_id, run_id, rel_path, stage, classified):
     else:
         conn.execute(
             "UPDATE file_errors SET attempts = attempts + 1, last_seen_at = ?, "
-            "message = ?, rel_path = ?, scan_run_id = ?, media_id = COALESCE(?, media_id) WHERE id = ?",
-            (utcnow(), classified.message, rel_path, run_id, media_id, row["id"]),
+            "message = ?, transient = ?, os_error_code = ?, rel_path = ?, "
+            "scan_run_id = ?, media_id = COALESCE(?, media_id) WHERE id = ?",
+            (utcnow(), classified.message, int(classified.transient), classified.os_error_code,
+             rel_path, run_id, media_id, row["id"]),
         )
 
 
@@ -454,8 +468,8 @@ def write_metadata(conn, media_id: int, run_id: int, values) -> None:
         "INSERT INTO media_metadata (media_id, scan_run_id, mime_type, width, height, "
         "orientation, camera_make, camera_model, lens, iso, exposure_time, f_number, "
         "focal_length, datetime_original, datetime_source, datetime_confidence, "
-        "timezone_offset, gps_latitude, gps_longitude, gps_altitude, raw_json, "
-        "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "timezone_offset, gps_latitude, gps_longitude, gps_altitude, "
+        "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(media_id) DO UPDATE SET "
         "scan_run_id=excluded.scan_run_id, mime_type=excluded.mime_type, "
         "width=excluded.width, height=excluded.height, "
@@ -468,14 +482,14 @@ def write_metadata(conn, media_id: int, run_id: int, values) -> None:
         "datetime_confidence=excluded.datetime_confidence, "
         "timezone_offset=excluded.timezone_offset, "
         "gps_latitude=excluded.gps_latitude, gps_longitude=excluded.gps_longitude, "
-        "gps_altitude=excluded.gps_altitude, raw_json=excluded.raw_json, "
+        "gps_altitude=excluded.gps_altitude, "
         "updated_at=excluded.updated_at",
         (media_id, run_id, values.mime_type, values.width, values.height,
          values.orientation, values.camera_make, values.camera_model, values.lens,
          values.iso, values.exposure_time, values.f_number, values.focal_length,
          values.datetime_original, values.datetime_source, values.datetime_confidence,
          values.timezone_offset, values.gps_latitude, values.gps_longitude,
-         values.gps_altitude, None, utcnow()),
+         values.gps_altitude, utcnow()),
     )
     _refresh_date(conn, media_id, previous)
 
@@ -1007,25 +1021,44 @@ def write_report(config: Config, conn, result: ScanResult) -> Path:
     Содержит реальные пути, поэтому пишется в `data/reports/` и в Git не попадает.
     """
 
+    root = conn.execute(
+        "SELECT archive_roots.id, archive_roots.unc_path FROM scan_runs "
+        "JOIN archive_roots ON archive_roots.id = scan_runs.archive_root_id "
+        "WHERE scan_runs.id = ?", (result.run_id,)).fetchone()
+    if root is None:
+        raise RuntimeError(f"Прогон #{result.run_id} отсутствует в базе")
+    root_id = root["id"]
     states = list(conn.execute(
-        "SELECT state, COUNT(*) AS n FROM media_files GROUP BY state ORDER BY n DESC"))
+        "SELECT state, COUNT(*) AS n FROM media_files WHERE archive_root_id = ? "
+        "GROUP BY state ORDER BY n DESC", (root_id,)))
+    # Ошибки обхода могут появиться до того, как у пути появился media_id.
+    open_errors = (
+        "FROM file_errors WHERE resolved_at IS NULL AND ("
+        "media_id IN (SELECT id FROM media_files WHERE archive_root_id = ?) OR "
+        "(media_id IS NULL AND scan_run_id IN ("
+        "SELECT id FROM scan_runs WHERE archive_root_id = ?))) "
+    )
     errors = list(conn.execute(
-        "SELECT category, transient, COUNT(*) AS n FROM file_errors "
-        "WHERE resolved_at IS NULL GROUP BY category, transient ORDER BY n DESC"))
+        "SELECT category, transient, COUNT(*) AS n " + open_errors
+        + "GROUP BY category, transient ORDER BY n DESC", (root_id, root_id)))
     worst = list(conn.execute(
-        "SELECT rel_path, category, attempts FROM file_errors "
-        "WHERE resolved_at IS NULL ORDER BY attempts DESC, last_seen_at DESC LIMIT 50"))
+        "SELECT rel_path, category, attempts " + open_errors
+        + "ORDER BY attempts DESC, last_seen_at DESC LIMIT 50", (root_id, root_id)))
     sources = list(conn.execute(
         "SELECT datetime_source, COUNT(*) AS n FROM media_metadata "
-        "GROUP BY datetime_source ORDER BY n DESC"))
+        "JOIN media_files ON media_files.id = media_metadata.media_id "
+        "WHERE media_files.archive_root_id = ? GROUP BY datetime_source ORDER BY n DESC",
+        (root_id,)))
     gps = conn.execute("SELECT COUNT(*) AS n FROM media_metadata "
-                       "WHERE gps_latitude IS NOT NULL").fetchone()["n"]
+                       "JOIN media_files ON media_files.id = media_metadata.media_id "
+                       "WHERE media_files.archive_root_id = ? AND gps_latitude IS NOT NULL",
+                       (root_id,)).fetchone()["n"]
 
     counters = result.counters
     lines = [
         f"# Проход #{result.run_id} — {datetime.now().strftime('%Y-%m-%d %H:%M')}",
         "",
-        f"Источник: `{config.archive.path}`  ",
+        f"Источник: `{root['unc_path']}`  ",
         f"Статус: **{result.status}**, длительность {counters.seconds} с",
         "",
         "## Счётчики прохода",

@@ -988,10 +988,13 @@ def test_large_mixed_shoot_supports_a_second_page_and_rechecks_the_decision(
         handle.close()
 
     key = quote(GROUP)
-    body = suggested_client.get(f"/geo/group?key={key}")[2].decode("utf-8")
+    body = suggested_client.get(f"/geo/group?key={key}&offset=5")[2].decode("utf-8")
     assert "Отклонены (1)" in body
     assert "Принять для 301 кадров" in body
     assert "Следующие" in body
+    assert "Предыдущие" not in body
+    second = suggested_client.get(f"/geo/group?key={key}&offset=301")[2].decode("utf-8")
+    assert 'offset=0">← Предыдущие' in second
     media = suggested_client.get(
         f"/geo/group/points?key={key}&status=suggested&offset=300")[2]
     assert len(json.loads(media)["frames"]) == 1

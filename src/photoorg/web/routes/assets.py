@@ -179,7 +179,7 @@ def full(request: Request, archive_id: str, media_id: int) -> Response:
             while left > 0:
                 block = handle.read(min(FULL_CHUNK, left))
                 if not block:
-                    break
+                    raise OSError("Оригинал укоротился во время чтения")
                 left -= len(block)
                 yield block
         finally:

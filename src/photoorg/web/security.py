@@ -153,14 +153,14 @@ class Session:
     def matches(self, candidate: str | None, now: float | None = None) -> bool:
         """Годится ли cookie: подпись верна и срок не вышел."""
         stamp, _, signature = (candidate or "").partition(".")
-        # `isascii` рядом с `isdigit`: «²» для `isdigit` цифра, а `int` её не
-        # берёт. Cookie `²…` роняла проверку `ValueError` — пятисотой ошибкой с
-        # трассировкой в журнале, до входа и от любого, кто дошёл до сервера.
-        if not signature or not (stamp.isascii() and stamp.isdigit()):
+        # Метка — целые секунды Unix, подпись — 64 ASCII-символа.
+        if not (1 <= len(stamp) <= 12 and stamp.isascii() and stamp.isdigit()
+                and len(signature) == sha256().digest_size * 2 and signature.isascii()):
             return False
-        if not hmac.compare_digest(self._sign(int(stamp)), signature):
+        issued_at = int(stamp)
+        if not hmac.compare_digest(self._sign(issued_at), signature):
             return False
-        age = (now if now is not None else time.time()) - int(stamp)
+        age = (now if now is not None else time.time()) - issued_at
         # Отрицательный возраст — метка из будущего: перевод часов назад не
         # должен продлевать сессию бесконечно, поэтому запас всего минута.
         return -60 <= age <= SESSION_MAX_AGE

@@ -812,7 +812,10 @@ def latest_receipt(config, person_id: int) -> dict | None:
 
 
 def read_receipt(path: str | Path) -> dict:
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise purge.PurgeError(f"{path}: не удалось прочитать JSON квитанции: {exc}") from exc
     if not isinstance(payload, dict):
         raise purge.PurgeError(f"{path}: ожидался объект квитанции")
     stored = payload.get("fingerprint")

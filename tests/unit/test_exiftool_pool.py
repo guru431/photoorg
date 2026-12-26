@@ -2,6 +2,8 @@
 
 from threading import Event, Lock
 
+import pytest
+
 from photoorg import paths
 from photoorg.scanner import runner
 
@@ -51,3 +53,29 @@ def test_next_batch_uses_the_free_exiftool_process(monkeypatch):
     assert not overlaps
     assert not failed
     assert records.keys() == {paths.path_key(name) for name in names}
+
+
+def test_start_failure_stops_started_and_partly_started_exiftool_processes(monkeypatch):
+    tools = []
+    failure = OSError("невозможно запустить следующий процесс")
+
+    class Tool:
+        def __init__(self, *_args, **_kwargs):
+            self.number = len(tools)
+            self.active = False
+            tools.append(self)
+
+        def start(self):
+            self.active = True
+            if self.number == 1:
+                raise failure
+
+        def stop(self):
+            self.active = False
+
+    monkeypatch.setattr(runner, "ExifTool", Tool)
+    with pytest.raises(OSError) as exc:
+        with runner.ExifToolPool("unused", size=3):
+            pytest.fail("Пул запустился")
+    assert exc.value is failure
+    assert not any(tool.active for tool in tools)

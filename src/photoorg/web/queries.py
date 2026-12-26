@@ -12,6 +12,8 @@ r"""Выборки интерфейса. Только чтение, только
 
 from __future__ import annotations
 
+from ..review import ACTIVE_OVERRIDES_FOR_MEDIA
+
 SOURCE = ("FROM media_files f "
           "LEFT JOIN media_metadata mm ON mm.media_id = f.id "
           "JOIN media_effective_dates ed ON ed.media_id = f.id "
@@ -337,10 +339,7 @@ def overrides_of(conn, media_id: int, rel_path_key: str) -> list[dict]:
     """Активные коррекции, влияющие на файл: его собственные и папочные."""
     return [dict(row) for row in conn.execute(
             "SELECT id, scope_type, scope_value, kind, seconds, value, created_at "
-            "FROM date_overrides WHERE revoked_at IS NULL AND "
-            "((scope_type = 'media' AND scope_value = ?) OR "
-            "(scope_type = 'folder' AND substr(?, 1, length(scope_value)) = scope_value)) "
-            "ORDER BY id", (str(media_id), rel_path_key))]
+            + ACTIVE_OVERRIDES_FOR_MEDIA, (str(media_id), rel_path_key))]
 
 
 def series_of(conn, media_id: int) -> dict | None:

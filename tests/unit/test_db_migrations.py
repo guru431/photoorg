@@ -27,6 +27,33 @@ def test_migrations_apply(tmp_path):
     conn.close()
 
 
+def test_upgrade_preserves_deferrals_and_cascades_only_a_deleted_media(tmp_path, monkeypatch):
+    with closing(db.connect(tmp_path / "catalog.sqlite3")) as conn:
+        with monkeypatch.context() as previous_schema:
+            previous_schema.setattr(db, "MIGRATIONS", MIGRATIONS[:40])
+            db.apply_migrations(conn)
+        conn.execute("INSERT INTO archive_roots (id, unc_path, created_at) "
+                     "VALUES (1, 'synthetic', 'then')")
+        conn.execute("INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+                     "state, first_seen_at) VALUES (1, 1, 'a', 'a', 'indexed', 'then'), "
+                     "(2, 1, 'b', 'b', 'indexed', 'then')")
+        conn.execute("INSERT INTO face_deferrals (id, media_id, geom_key, reason, created_at) "
+                     "VALUES (3, 1, 'a', 'keep during migration', 'then'), "
+                     "(5, 2, 'b', 'keep after deletion', 'then'), (90, 2, 'c', '', 'then')")
+        conn.execute("DELETE FROM face_deferrals WHERE id=90")
+        conn.commit()
+
+        db.apply_migrations(conn)
+        rows = conn.execute("SELECT id, reason FROM face_deferrals ORDER BY id").fetchall()
+        assert [tuple(row) for row in rows] == [(3, 'keep during migration'), (5, 'keep after deletion')]
+        conn.execute("DELETE FROM media_files WHERE id=1")
+        assert [row[0] for row in conn.execute("SELECT id FROM face_deferrals")] == [5]
+        new = conn.execute("INSERT INTO face_deferrals (media_id, geom_key, created_at) "
+                           "VALUES (2, 'c', 'then') RETURNING id").fetchone()
+        assert new[0] > 90
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+
 def test_upgrade_reclassifies_only_old_near_copies_with_different_hashes(tmp_path, monkeypatch):
     with closing(db.connect(tmp_path / "catalog.sqlite3")) as conn:
         with monkeypatch.context() as previous_schema:
@@ -62,6 +89,35 @@ def test_upgrade_reclassifies_only_old_near_copies_with_different_hashes(tmp_pat
         )] == ["series", "copy", "copy", "undated"]
         assert conn.execute("SELECT COUNT(*) FROM duplicate_members").fetchone()[0] == 8
         assert not db.apply_migrations(conn)
+
+
+def test_upgrade_reopens_only_incomplete_exif_rollbacks(tmp_path, monkeypatch):
+    with closing(db.connect(tmp_path / "catalog.sqlite3")) as conn:
+        with monkeypatch.context() as previous_schema:
+            previous_schema.setattr(db, "MIGRATIONS", MIGRATIONS[:-1])
+            db.apply_migrations(conn)
+        cases = [("partial", "tags", "mismatched"),
+                 ("complete", "tags", "rolled-back"),
+                 ("file-date", "file-date", "mismatched")]
+        for batch, kind, status in cases:
+            conn.execute(
+                "INSERT INTO exif_write_batches (batch_id, archive_id, kind, root, requested, "
+                "status, author, created_at, rolled_back_at) "
+                "VALUES (?, 'main', ?, 'copies', 1, 'rolled-back', 'test', 'then', 'then')",
+                (batch, kind))
+            conn.execute(
+                "INSERT INTO exif_write_items (batch_id, rel_path, tags_before, tags_after, "
+                "status, created_at) VALUES (?, 'frame.jpg', '{}', '{}', ?, 'then')",
+                (batch, status))
+        conn.commit()
+
+        assert [item.version for item in db.apply_migrations(conn)] == [42]
+        batches = conn.execute("SELECT batch_id, status, rolled_back_at FROM exif_write_batches")
+        assert {row[0]: tuple(row)[1:] for row in batches} == {
+            "partial": ("failed", None),
+            "complete": ("rolled-back", "then"),
+            "file-date": ("rolled-back", "then"),
+        }
 
 
 def test_failed_migration_leaves_nothing_behind(tmp_path, monkeypatch):
@@ -144,6 +200,8 @@ CHECKSUMS = {
     38: "c74e5b48ccb5c9d0ed7c17c23bf36e1f4555945bff5126d9f6528721221c1353",
     39: "993af86fcdcebcfa3af3ce7e0c8739d5ccdd26562cf99faa82581dc3a39b2d6d",
     40: "be5a74633a4ef0f5556868b1fc92767e6120b17276639cae02e50e95f304b95b",
+    41: "3ca6b6679721edc5ea8d84b96d54e5ad90e9c8f00edaa456e2ba8121fd42172e",
+    42: "581c0b256e57a8d9255ad5cadfaf1acf865c9a7575c39c27a844c51151de9ffc",
 }
 
 

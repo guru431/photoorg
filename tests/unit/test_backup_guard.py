@@ -15,7 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -90,6 +90,37 @@ def test_age_is_counted_from_the_verification_not_from_the_file(tmp_path):
 def test_a_fresh_copy_passes(tmp_path):
     make_backup(tmp_path)
     assert preflight.backup_problem(tmp_path) is None
+
+
+@pytest.mark.parametrize(("stamp", "message"), [
+    ("2026-01-08T14:00:00+03:00", None),
+    ("2026-01-08T15:00:01+03:00", "будущем"),
+    ("2026-01-01T14:59:59+03:00", "старше"),
+    (42, "неразборчиво"),
+])
+def test_backup_age_uses_the_instant_of_verification(tmp_path, stamp, message):
+    path = make_backup(tmp_path)
+    status = read_status(path)
+    status["verified_at"] = stamp
+    write_status_raw(path, status)
+
+    now = datetime(2026, 1, 8, 12, tzinfo=timezone.utc)
+    problem = preflight.backup_problem(tmp_path, now=now)
+    if message is None:
+        assert problem is None
+    else:
+        assert problem and message in problem
+
+
+def test_legacy_verification_time_is_local(tmp_path):
+    path = make_backup(tmp_path)
+    status = read_status(path)
+    local_time = datetime(2026, 1, 8, 12)
+    status["verified_at"] = local_time.isoformat()
+    write_status_raw(path, status)
+    now = local_time.astimezone(timezone.utc) + timedelta(hours=1)
+
+    assert preflight.backup_problem(tmp_path, now=now) is None
 
 
 def test_same_size_and_mtime_but_other_bytes_is_refused_before_a_deletion(tmp_path):

@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from io import BytesIO
 from types import SimpleNamespace
 
 import pytest
@@ -14,8 +16,9 @@ import pytest
 from photoorg.config import MapConfig
 from photoorg.geo import tiles
 from photoorg.web.render import Denied
+from photoorg.web.routes import assets
 from photoorg.web.routes import map as map_routes
-from photoorg.web.routes.common import (digits_of, media_ids_of, number_of,
+from photoorg.web.routes.common import (bbox_of, digits_of, media_ids_of, number_of,
                                         offset_of, required_number)
 
 NOT_ASCII = ["²", "³", "①", "٣"]
@@ -53,6 +56,31 @@ def test_plain_digits_still_pass():
     assert number_of(request_with(person="4"), "person") == 4
     assert digits_of(request_with(year="2019"), "year", 4) == "2019"
     assert required_number("12", "места") == 12
+
+
+def test_a_reversed_latitude_window_is_ignored():
+    assert bbox_of(request_with(bbox="37,56,38,55")) is None
+    assert bbox_of(request_with(bbox="175,-10,185,10")) == (175, -10, 185, 10)
+
+
+def test_a_shrinking_original_fails_the_stream(monkeypatch, tmp_path):
+    row = {"rel_path": "frame.jpg", "size": 6, "format": "jpeg"}
+    handle = BytesIO(b"abc")
+    conn = SimpleNamespace(
+        execute=lambda *_: SimpleNamespace(fetchone=lambda: row), close=lambda: None)
+    item = SimpleNamespace(
+        read_only=lambda: conn, config=SimpleNamespace(archive=SimpleNamespace(path=tmp_path)))
+    monkeypatch.setattr(assets, "archive_of", lambda *_: item)
+    monkeypatch.setattr(assets.archivegate.Gate, "open",
+                        lambda *_: (handle, None, SimpleNamespace(st_size=6)))
+    response = assets.full(request_with(), "test", 1)
+
+    async def consume():
+        return [chunk async for chunk in response.body_iterator]
+
+    with pytest.raises(OSError, match="чтения"):
+        asyncio.run(consume())
+    assert handle.closed
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e999"])

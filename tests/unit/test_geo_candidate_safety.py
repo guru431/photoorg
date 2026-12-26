@@ -1,5 +1,6 @@
 """Неполный подбор и старая дата не превращаются в подтверждённое место."""
 
+import sqlite3
 from contextlib import closing
 
 import pytest
@@ -76,6 +77,35 @@ def test_confirm_uses_one_transaction_even_without_an_external_writer(conn):
     read = next(i for i, sql in enumerate(statements) if "SELECT c.*" in sql)
     assert any(sql == "BEGIN IMMEDIATE" for sql in statements[:read])
     conn.rollback()
+
+
+def test_revoke_stale_handles_more_frames_than_sqlite_parameters(conn):
+    for media_id in range(4, 9):
+        name = f"{media_id}.jpg"
+        conn.execute(
+            "INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+            "state, first_seen_at) VALUES (?,1,?,?,'indexed','then')", (media_id, name, name))
+        conn.execute(
+            "INSERT INTO geo_candidates (media_id, analysis_run_id, latitude, longitude, "
+            "uncertainty_m, method, group_key, status, created_at) "
+            "SELECT ?, analysis_run_id, latitude, longitude, uncertainty_m, method, group_key, "
+            "status, created_at FROM geo_candidates WHERE media_id=2", (media_id,))
+    assert candidates.confirm_group(conn, "good") == 7
+    assert candidates.confirm_group(conn, "failed") == 1
+    conn.execute("UPDATE geo_candidates SET date_stale=1")
+    conn.execute("UPDATE geo_points SET source='manual' WHERE media_id=2")
+    limit = conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 8)
+    try:
+        assert candidates.revoke_stale(conn) == 8
+        assert candidates.revoke_stale(conn) == 0
+    finally:
+        conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+    assert [tuple(row) for row in conn.execute(
+        "SELECT media_id, source FROM geo_points")] == [(2, "manual")]
+    assert {row["status"] for row in conn.execute(
+        "SELECT status FROM geo_candidates")} == {candidates.STATUS_SUGGESTED}
+    assert [row["new_value"] for row in conn.execute(
+        "SELECT new_value FROM audit_log WHERE action='geo-candidates-revoke-stale'")] == ["8"]
 
 
 @pytest.mark.parametrize("source", ["manual", "inferred-track"])

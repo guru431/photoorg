@@ -45,7 +45,8 @@ _POSIX_ROOTED = rf"/(?:{_POSIX_ROOT})(?:/{_POSIX_SEG})+"
 _POSIX_NAMED = rf"(?:/{_POSIX_SEG})+/{_POSIX_SEG}\.[A-Za-z0-9]{{1,8}}"
 
 _PATH_RE = re.compile(rf"{_WINDOWS_PATH}|{_POSIX_ROOTED}|{_POSIX_NAMED}")
-# Координата с четырьмя и более знаками после точки — это GPS, а не размер файла.
+# Одиночная координата в свободном тексте неотличима от числа с дробью.
+# Дробные метрики передавайте числовыми полями event(): фильтр их сохраняет.
 _COORD_RE = re.compile(r"\b-?\d{1,3}\.\d{4,}\b")
 
 

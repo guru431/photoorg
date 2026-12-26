@@ -239,6 +239,12 @@ def _resolve(project_root: Path, value: str) -> Path:
     return Path(paths.normalize(path))
 
 
+def _string_array(value: object, field: str) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) for item in value):
+        raise ConfigError(f"{field} должен быть массивом строк TOML")
+    return tuple(value)
+
+
 def load(config_path: str | os.PathLike[str] | None = None,
          project_root: Path | None = None, *,
          archive_id: str | None = None, archive_title: str | None = None) -> Config:
@@ -273,8 +279,10 @@ def load(config_path: str | os.PathLike[str] | None = None,
     # используется только UNC: на машине несколько шар с одинаковым именем.
     archive = ArchiveConfig(
         path=paths.resolve_drive(archive_path),
-        exclude_dirs=tuple(archive_raw.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS)),
-        exclude_globs=tuple(archive_raw.get("exclude_globs", DEFAULT_EXCLUDE_GLOBS)),
+        exclude_dirs=_string_array(archive_raw.get("exclude_dirs", DEFAULT_EXCLUDE_DIRS),
+                                   "[archive].exclude_dirs"),
+        exclude_globs=_string_array(archive_raw.get("exclude_globs", DEFAULT_EXCLUDE_GLOBS),
+                                    "[archive].exclude_globs"),
     )
 
     storage_raw = data.get("storage", {})
@@ -351,8 +359,8 @@ def load(config_path: str | os.PathLike[str] | None = None,
                        if web_raw.get("password_hash") else None),
         socket=str(web_raw["socket"]) if web_raw.get("socket") else None,
         root_path=str(web_raw.get("root_path", "")).rstrip("/"),
-        allowed_hosts=tuple(str(name).lower()
-                            for name in web_raw.get("allowed_hosts", ())),
+        allowed_hosts=tuple(name.lower() for name in
+                            _string_array(web_raw.get("allowed_hosts", ()), "[web].allowed_hosts")),
     )
 
     # Префикс проверяется вне ветки сокета: `serve --socket` перекрывает

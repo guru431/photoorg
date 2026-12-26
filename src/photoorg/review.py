@@ -140,6 +140,14 @@ def apply_overrides(base: str | None, overrides) -> tuple[str | None, str, int |
 
 # --- активные коррекции -----------------------------------------------------
 
+# Буквальный префикс нормализованного пути, включая завершающий разделитель.
+ACTIVE_OVERRIDES_FOR_MEDIA = (
+    "FROM date_overrides WHERE revoked_at IS NULL AND "
+    "((scope_type = 'media' AND scope_value = ?) OR "
+    "(scope_type = 'folder' AND substr(?, 1, length(scope_value)) = scope_value)) "
+    "ORDER BY id")
+
+
 def active_overrides(conn) -> tuple[dict[int, list[Override]], list[Override]]:
     """Активные коррекции: по файлам и по папкам отдельно.
 

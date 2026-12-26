@@ -535,6 +535,9 @@ def plan(conn, path: Path, *, shown: int = 50, choices: dict | None = None) -> P
             digests = [digest, *(record.get("members") or [])]
         if record.get("scope_type") == "media":
             digests = [record.get("scope_value")]
+        # Для переноса лица нужен индексированный кадр, на котором можно
+        # восстановить привязку к детекции. Для сверки остальных записей
+        # достаточно сохранённой в каталоге контрольной суммы кадра.
         present = by_digest if kind == KIND_ASSIGNMENT else known
         lost = [value for value in digests if value and value not in present]
         if lost:

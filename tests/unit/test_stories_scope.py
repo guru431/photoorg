@@ -14,6 +14,13 @@ import pytest
 from photoorg import review, stories
 
 
+def test_story_time_gap_crosses_a_leap_day():
+    before = stories._seconds("2024-02-28T12:00:00")
+    after = stories._seconds("2024-03-01T12:00:00")
+    assert after - before == 2 * 24 * 60 * 60
+    assert stories._seconds("2023-02-29T12:00:00") is None
+
+
 @pytest.mark.parametrize("spelling", [
     "2020\\Поездка", "2020/Поездка", "\\2020\\Поездка\\", "/2020/ПОЕЗДКА/",
 ])

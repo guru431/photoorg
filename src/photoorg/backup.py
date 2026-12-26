@@ -283,7 +283,7 @@ def write_status(backup_path: Path, result: "VerifyResult", *,
     stat = Path(backup_path).stat()
     fileops.publish_text(path, json.dumps({
         "ok": result.ok,
-        "verified_at": datetime.now().isoformat(timespec="seconds"),
+        "verified_at": db.utcnow(),
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
         "sha256": digest or digest_of(Path(backup_path)),
@@ -505,7 +505,7 @@ def drill(backup_path: Path, source_database: Path | None = None, *,
         if not payload.get("sha256"):
             notes.append("отметка SHA-256 отсутствует, проверена структура копии")
         shutil.copy2(backup_path, target)
-        conn = db.connect(target, read_only=True)
+        conn = _open_copy(target)
         try:
             ok, found = db.integrity(conn)
             problems.extend(found)
@@ -537,7 +537,7 @@ def drill(backup_path: Path, source_database: Path | None = None, *,
                 conn.close()
 
         if ok:
-            conn = db.connect(target, read_only=True)
+            conn = _open_copy(target)
             try:
                 rows = conn.execute(
                     "SELECT COUNT(*) AS c FROM media_files").fetchone()["c"]

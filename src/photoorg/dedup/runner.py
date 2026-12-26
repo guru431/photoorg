@@ -236,7 +236,7 @@ class Deduplicator:
                     )
                     self.counters.hashed_candidates += 1
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
 

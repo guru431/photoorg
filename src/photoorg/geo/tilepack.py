@@ -82,28 +82,27 @@ def _open_index(index: Path, *, read_only: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def recognized(container: Path, index: Path) -> bool:
-    """Тот ли это контейнер, который собрала прошлая сборка этого индекса.
-
-    Единственный способ отличить «наш пакет, который можно пересобрать» от
-    «чужого файла, который сборка сотрёт». Проверяется не имя и не расширение —
-    имя как раз и бывает опечаткой, — а запись в индексе: тот же путь и тот же
-    отпечаток содержимого.
-    """
-    container, index = Path(container), Path(index)
-    if not index.is_file():
-        return False
+def _index_metadata(index: Path) -> dict:
+    if index.is_symlink():
+        return {}
     try:
         conn = _open_index(index, read_only=True)
     except (PackError, sqlite3.DatabaseError):
-        return False
+        return {}
     try:
-        meta = {row["key"]: row["value"] for row in
+        conn.execute("SELECT z, x, y, offset, length FROM pack_tiles LIMIT 0")
+        return {row["key"]: row["value"] for row in
                 conn.execute("SELECT key, value FROM pack_meta")}
     except sqlite3.DatabaseError:
-        return False
+        return {}
     finally:
         conn.close()
+
+
+def recognized(container: Path, index: Path) -> bool:
+    """Существующий контейнер принадлежит индексу с тем же путём и отпечатком."""
+    container, index = Path(container), Path(index)
+    meta = _index_metadata(index)
     if meta.get("container") != str(container):
         return False
     try:
@@ -158,10 +157,13 @@ def _resume_publication(container: Path, index: Path) -> bool:
     if not staging.is_file():
         return False
     if not recognized(container, staging):
-        # Отложенный индекс собран для другого контейнера: доводить нечего, а
-        # молча оставлять его рядом значит копить ложную возможность починки.
-        os.remove(paths.extended(str(staging)))
         return False
+    if os.path.lexists(paths.extended(str(index))):
+        previous = _index_metadata(index)
+        # На этом шаге новый контейнер уже опубликован, поэтому его отпечаток
+        # отличается от отпечатка старого индекса той же пары.
+        if previous.get("container") != str(container) or not previous.get("fingerprint"):
+            raise PackError(f"{index} уже существует и не является индексом пакета {container}")
     os.replace(paths.extended(str(staging)), paths.extended(str(index)))
     return True
 
@@ -186,6 +188,12 @@ def _guard_target(container: Path, partial: Path, index: Path, *,
             raise PackError(
                 f"{container} — пакет, собранный прежде. Пересборка стирает его "
                 "вместе с индексом: повторите с --replace, если это и нужно.")
+    elif os.path.lexists(paths.extended(str(index))):
+        raise PackError(f"{index} уже существует и не является индексом пакета {container}")
+
+    staging = staging_index(index)
+    if os.path.lexists(paths.extended(str(staging))):
+        raise PackError(f"отложенный индекс пакета {staging} уже существует; проверьте его вручную")
 
     leftover = paths.extended(str(partial))
     if os.path.lexists(leftover):
@@ -213,17 +221,27 @@ def build(cache_root: Path, container: Path, index: Path, *,
         raise PackError(f"кэша тайлов нет: {cache_root}")
     container = Path(container)
     index = Path(index)
-    # До всех проверок: оборванная прошлая публикация обязана быть достроена, а
-    # не принята за «чужой файл по пути контейнера».
-    if _resume_publication(container, index) and not replace:
+    partial = container.with_suffix(container.suffix + ".part")
+    staging = staging_index(index)
+    targets = (container, index, partial, staging)
+    try:
+        resolved = {path.resolve() for path in targets}
+    except (OSError, RuntimeError) as exc:
+        raise PackError(f"не удалось проверить пути пакета: {exc}") from exc
+    if len(resolved) != len(targets):
+        raise PackError("для контейнера, индекса пакета и временных файлов нужны разные пути")
+    # После первой замены `.part` контейнера уже нет, а прежний индекс ещё
+    # не соответствует новому контейнеру: сперва завершаем публикацию.
+    resumed = (not os.path.lexists(paths.extended(str(partial)))
+               and _resume_publication(container, index))
+    if resumed and not replace:
         # Повтор завершает прежнюю сборку. Кэш мог измениться с тех пор,
         # поэтому итог берётся из только что опубликованного индекса.
         coverage = _coverage(container, index)
         return PackInfo(container, index, len(coverage),
                         os.path.getsize(paths.extended(str(container))),
                         tuple(sorted({z for z, _, _ in coverage})))
-    _guard_target(container, container.with_suffix(container.suffix + ".part"),
-                  index, replace=replace)
+    _guard_target(container, partial, index, replace=replace)
     container.parent.mkdir(parents=True, exist_ok=True)
 
     found: list[tuple[int, int, int, Path]] = []
@@ -243,11 +261,10 @@ def build(cache_root: Path, container: Path, index: Path, *,
     # Контейнер пишется во временный файл и переименовывается: прерванная сборка
     # не должна оставить наполовину записанный пакет под рабочим именем — его
     # индекс укажет на смещения, которых в файле нет.
-    partial = container.with_suffix(container.suffix + ".part")
     entries: list[tuple[int, int, int, int, int]] = []
     unreadable: list[Path] = []
     offset = 0
-    with open(partial, "wb") as out:
+    with open(partial, "xb") as out:
         for number, (z, x, y, path) in enumerate(found, start=1):
             try:
                 data = path.read_bytes()
@@ -288,7 +305,6 @@ def build(cache_root: Path, container: Path, index: Path, *,
     # Отпечаток снимается с собранного временного файла: он описывает те же
     # байты, что через мгновение станут контейнером, и переименование их не
     # меняет. Любая ошибка SQLite на этом шаге оставляет прежнюю пару целой.
-    staging = staging_index(index)
     try:
         _write_index(staging, container, partial, entries)
     except PackError:
@@ -317,11 +333,16 @@ def _write_index(target: Path, container: Path, source: Path, entries) -> None:
     базу: сырая `sqlite3.DatabaseError` выходила из CLI трассировкой, а команда
     обязана отвечать сообщением и ненулевым кодом.
     """
-    if target.is_file():
-        os.remove(paths.extended(str(target)))
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch(exist_ok=False)
+    except OSError as exc:
+        raise PackError(f"индекс пакета {target} не создаётся: {exc}") from exc
     try:
         conn = _open_index(target)
-    except sqlite3.DatabaseError as exc:
+    except (sqlite3.DatabaseError, OSError) as exc:
+        with contextlib.suppress(OSError):
+            os.remove(paths.extended(str(target)))
         raise PackError(f"индекс пакета {target} не открывается: {exc}") from exc
     try:
         conn.executescript(

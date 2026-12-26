@@ -99,6 +99,8 @@ def test_only_confirmed_points_make_the_route(journey):
     assert [point["media_id"] for point in trip.points] == [1, 2, 3, 5]
     assert trip.uncertain == 1
     assert trip.has_route
+    assert trips.guarded_route(journey["conn"], trip) == [
+        [{**point, "zone": None} for point in trip.points]]
 
 
 def test_the_range_is_a_boundary_not_a_hint(journey):

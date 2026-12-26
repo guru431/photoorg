@@ -122,6 +122,35 @@ def test_read_all_refuses_a_file_over_the_memory_limit(tmp_path, monkeypatch):
         == b"\xff\xd8\xff"
 
 
+def test_read_all_keeps_its_budget_when_file_grows_after_stat(tmp_path, monkeypatch):
+    path = write(tmp_path / "a.jpg", b"abc")
+    real_open = open
+    read_sizes = []
+
+    class GrowingFile:
+        def __enter__(self):
+            self.handle = real_open(path, "rb")
+            return self
+
+        def __exit__(self, *_):
+            self.handle.close()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def read(self, size=-1):
+            read_sizes.append(size)
+            with real_open(path, "ab") as writer:
+                writer.write(b"x" * 100)
+            return self.handle.read(size)
+
+    monkeypatch.setattr(content, "MAX_IN_MEMORY_BYTES", 10)
+    monkeypatch.setattr(content, "open", lambda *args, **kwargs: GrowingFile(), raising=False)
+    with pytest.raises(content.ChangedDuringRead):
+        content.read_all(str(path))
+    assert read_sizes == [4]
+
+
 def test_identity_is_text_not_number(tmp_path):
     """Индекс файла на SMB — 128-битный, в INTEGER SQLite он не помещается."""
     path = write(tmp_path / "a.jpg", b"\xff\xd8\xff" + b"x" * 100)

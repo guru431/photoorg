@@ -84,12 +84,11 @@ def write_confirming(item, build) -> None:
 
 
 def sweep_confirmed_crops(item) -> None:
-    conn = item.writable()
-    try:
+    # Подтверждения и очередь уже сохранены. При отказе уборка повторится.
+    with (contextlib.suppress(OSError, sqlite3.OperationalError),
+          contextlib.closing(item.writable()) as conn):
         cache.sweep_deletions(conn, item.config.storage.cache,
                               previews_root=item.config.storage.previews)
-    finally:
-        conn.close()
 
 
 def face_choices(values: list[str]) -> dict[int, str]:
@@ -655,11 +654,7 @@ def cluster_decision(request: Request, archive_id: str, cluster_id: int,
         handle.commit()
     finally:
         handle.close()
-    try:
-        sweep_confirmed_crops(item)
-    except (OSError, sqlite3.OperationalError):
-        # Подтверждения и очередь уборки уже сохранены в согласованных базах.
-        pass
+    sweep_confirmed_crops(item)
     return back(request, f"/a/{archive_id}/person/{person_id}")
 
 

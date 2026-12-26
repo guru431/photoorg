@@ -58,6 +58,22 @@ def test_verification_leaves_no_shared_memory_next_to_the_copy(copy: Path):
     assert not Path(f"{copy}-shm").exists()
 
 
+def test_drill_reads_its_private_copy_without_network_locks(copy, tmp_path, monkeypatch):
+    original = db.connect
+    workdir = tmp_path / "drill"
+
+    def connect(path, **kwargs):
+        if path.parent == workdir and kwargs.get("read_only") and not kwargs.get("immutable"):
+            raise sqlite3.OperationalError("locking protocol")
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(backup_mod.db, "connect", connect)
+    result = backup_mod.drill(copy, workdir=workdir)
+
+    assert result["ok"], result["problems"]
+    assert not list(workdir.iterdir())
+
+
 def test_a_copy_with_a_non_empty_wal_is_opened_the_strict_way(copy: Path, monkeypatch):
     """Страницы вне основного файла `immutable=1` не увидит — тогда только mode=ro.
 

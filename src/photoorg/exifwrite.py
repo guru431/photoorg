@@ -76,6 +76,7 @@ STATUS_CHANGED = "changed-before-write"
 STATUS_FAILED = "failed"
 STATUS_MISMATCHED = "mismatched"
 STATUS_ROLLED_BACK = "rolled-back"
+ROLLBACK_STATUSES = (STATUS_WRITTEN, STATUS_PLANNED, STATUS_MISMATCHED)
 
 BATCH_PLANNED = "planned"
 BATCH_WRITTEN = "written"
@@ -488,7 +489,7 @@ def render_rollback_args(items: list[dict]) -> str:
 
 
 def _updated_targets(output: str) -> set[int]:
-    """Каждый блок пишет один файл. Маркер отделяет отчёты ExifTool."""
+    """`-echo3` выводит маркер после результата своего блока, включая последний."""
     updated: set[int] = set()
     successful = False
     for line in output.splitlines():
@@ -1024,12 +1025,11 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
     suspect: list[dict] = []
     # `planned` берётся наравне с `written`: так выглядит запись, прерванная
     # между запуском ExifTool и записью результата. Часть оригиналов при этом
-    # уже изменена, и именно их и надо вернуть. Различие в том, с чем сверять
-    # текущую сумму: у `written` известна сумма после записи, у `planned` —
-    # только до неё (FINDINGS, 2026-08-12).
+    # уже изменена, и именно их и надо вернуть. `mismatched` тоже мог изменить
+    # файл. С ним, как и с `written`, сверяемся по снятой после записи сумме.
     for row in conn.execute(
-            "SELECT * FROM exif_write_items WHERE batch_id = ? AND status IN (?, ?) "
-            "ORDER BY id", (batch_id, STATUS_WRITTEN, STATUS_PLANNED)):
+            "SELECT * FROM exif_write_items WHERE batch_id = ? AND status IN (?, ?, ?) "
+            "ORDER BY id", (batch_id, *ROLLBACK_STATUSES)):
         item = dict(row)
         try:
             # Откат пишет в оригиналы ровно так же, как запись, — и путь берётся
@@ -1176,9 +1176,8 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
               new_value=item["tags_before"], batch_id=batch_id, author=author)
         result.restored += 1
     for row in result.mismatched:
-        # Статус не меняется: строка остаётся `written`/`planned`, и повторный
-        # откат её выберет. Причина записывается, иначе выяснять её пришлось бы
-        # вручную по копии оригинала в `exif-backup`.
+        # Статус сохраняется для повторного отката. Без записанной причины
+        # её пришлось бы выяснять вручную по копии в `exif-backup`.
         conn.execute(
             "UPDATE exif_write_items SET detail = ? WHERE batch_id = ? "
             "AND rel_path = ?",
@@ -1201,8 +1200,8 @@ def _finish_rollback(conn, result: RollbackResult, untouched: list[int], *, now:
             "UPDATE exif_write_items SET detail = ? WHERE batch_id = ? AND rel_path = ?",
             (f"откат не выполнен: {row['reason']}", result.batch_id, row["rel_path"]))
     left = conn.execute(
-        "SELECT 1 FROM exif_write_items WHERE batch_id = ? AND status IN (?, ?) LIMIT 1",
-        (result.batch_id, STATUS_WRITTEN, STATUS_PLANNED)).fetchone()
+        "SELECT 1 FROM exif_write_items WHERE batch_id = ? AND status IN (?, ?, ?) LIMIT 1",
+        (result.batch_id, *ROLLBACK_STATUSES)).fetchone()
     if left is None:
         conn.execute(
             "UPDATE exif_write_batches SET status = ?, rolled_back_at = ? "
@@ -1316,10 +1315,10 @@ SELECT b.*,
         (b.status = 'planned' OR EXISTS (
             SELECT 1 FROM exif_write_items i
             WHERE i.batch_id = b.batch_id AND i.status = 'planned'))) AS incomplete,
-       (b.rolled_back_at IS NULL AND b.kind != 'file-date' AND EXISTS (
+       (b.rolled_back_at IS NULL AND b.kind != ? AND EXISTS (
             SELECT 1 FROM exif_write_items i
             WHERE i.batch_id = b.batch_id
-            AND i.status IN ('planned', 'written'))) AS can_rollback
+            AND i.status IN (?, ?, ?))) AS can_rollback
 FROM exif_write_batches b
 """
 
@@ -1343,7 +1342,7 @@ def require_schema(conn) -> None:
 def batch_of(conn, batch_id: str) -> dict | None:
     require_schema(conn)
     row = conn.execute(_BATCH_QUERY + " WHERE b.batch_id = ?",
-                       (batch_id,)).fetchone()
+                       (KIND_FILE_DATE, *ROLLBACK_STATUSES, batch_id)).fetchone()
     return dict(row) if row else None
 
 
@@ -1351,7 +1350,7 @@ def batches(conn, *, limit: int = 50, offset: int = 0) -> list[dict]:
     require_schema(conn)
     return [dict(row) for row in conn.execute(
         _BATCH_QUERY + " ORDER BY b.created_at DESC, b.batch_id "
-        "LIMIT ? OFFSET ?", (limit, offset))]
+        "LIMIT ? OFFSET ?", (KIND_FILE_DATE, *ROLLBACK_STATUSES, limit, offset))]
 
 
 ITEM_FAILURES = (

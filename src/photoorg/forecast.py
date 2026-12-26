@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import paths
+from . import _paths_posix, paths
 
 # Измерено 2026-08-03 на полном архиве: 47 814 файлов дали базу 39.4 МБ, то есть
 # 824 байта на файл при заполненных media_files и media_metadata. Заложено с
@@ -63,15 +63,10 @@ class Need:
 
 def _mount_points() -> list[str]:
     """Точки монтирования этой системы, длинные раньше коротких."""
-    try:
-        with open("/proc/mounts", encoding="utf-8") as handle:
-            points = [line.split()[1] for line in handle if len(line.split()) >= 2]
-    except OSError:
-        points = ["/"]
-    return sorted(set(points) | {"/"}, key=len, reverse=True)
+    return sorted(_paths_posix.mount_points() | {"/"}, key=len, reverse=True)
 
 
-def volume_of(path: str | os.PathLike[str]) -> str:
+def volume_of(path: str | os.PathLike[str], *, mounts: list[str] | None = None) -> str:
     r"""Том, на котором лежит путь: `C:\`, `\\fileserver\dd$\` или `/mnt/fileserver`.
 
     На Windows том — буква или корень шары, и буква сетевого диска
@@ -92,7 +87,7 @@ def volume_of(path: str | os.PathLike[str]) -> str:
         return drive if drive.endswith("\\") else drive + "\\"
 
     text = paths.normalize(path)
-    for point in _mount_points():
+    for point in _mount_points() if mounts is None else mounts:
         if text == point or text.startswith(point.rstrip("/") + "/"):
             return point
     return "/"
@@ -123,13 +118,14 @@ def by_volume(estimate: Forecast, *, database: Path, cache: Path, models: Path,
     ]
     if previews:
         items.append(("Превью 1024px", estimate.previews, Path(previews)))
+    mounts = None if os.name == "nt" else _mount_points()
     if (estimate.backups > estimate.backup_keep * estimate.db
-            and volume_of(database) != volume_of(backup)):
+            and volume_of(database, mounts=mounts) != volume_of(backup, mounts=mounts)):
         items.append(("Подготовка копии до переноса", estimate.db, Path(database).parent))
 
     grouped: dict[str, list[tuple[str, int]]] = {}
     for name, size, root in items:
-        grouped.setdefault(volume_of(root), []).append((name, size))
+        grouped.setdefault(volume_of(root, mounts=mounts), []).append((name, size))
 
     needs = [Need(volume=volume, total=sum(size for _, size in artifacts),
                   artifacts=tuple(artifacts))

@@ -25,7 +25,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import backup as backup_mod
@@ -62,7 +62,7 @@ def accept(conn, note: str) -> str:
     text = (note or "").strip()
     if not text:
         raise ReviewError("приёмка отмечается с пояснением, что именно проверено")
-    value = f"{datetime.now().isoformat(timespec='seconds')} · {text}"
+    value = f"{db.utcnow()} · {text}"
     db.set_state(conn, ACCEPTANCE_KEY, value)
     return value
 
@@ -114,12 +114,16 @@ def backup_problem(backup_dir: Path, *, database: Path | None = None,
         return (f"у копии {latest.name} не записано, когда её проверяли — "
                 "возраст проверки установить нечем")
     try:
-        checked = datetime.fromisoformat(verified_at)
-    except ValueError:
+        # Старые отметки без смещения записывались в местном времени.
+        checked = datetime.fromisoformat(verified_at).astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
         return (f"у копии {latest.name} время проверки записано неразборчиво: "
                 f"{verified_at!r}")
 
-    age = (now or datetime.now()) - checked
+    current = datetime.now(timezone.utc) if now is None else now.astimezone(timezone.utc)
+    age = current - checked
+    if age < timedelta(0):
+        return f"у копии {latest.name} время проверки в будущем"
     if age > MAX_BACKUP_AGE:
         return (f"последняя проверенная копия {latest.name} старше "
                 f"{MAX_BACKUP_AGE.days} суток: проверялась {age.days} сут. назад")

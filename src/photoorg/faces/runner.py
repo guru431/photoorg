@@ -560,7 +560,7 @@ NOT_CONFIRMED = ("NOT EXISTS (SELECT 1 FROM face_assignments a WHERE "
                  "a.face_id = face_detections.id AND a.status = 'confirmed')")
 
 
-def _attach_crop(conn, face_id: int, key: str, condition: str | None) -> bool:
+def _attach_crop(conn, face_id: int, key: str, condition: str | None) -> int | None:
     """Проставляет ключ записанной вырезки; не вышло — хоронит её байты.
 
     Вызывается внутри транзакции. Файл уже на диске, и без ссылки на него это
@@ -573,13 +573,27 @@ def _attach_crop(conn, face_id: int, key: str, condition: str | None) -> bool:
              "AND crop_key IS NULL")
     if condition:
         query += f" AND {condition}"
-    if conn.execute(query, (key, face_id)).rowcount:
+    row = conn.execute(query + " RETURNING media_id", (key, face_id)).fetchone()
+    if row is not None:
         cache.cancel_deletion(conn, cache.KIND_FACE_CROPS, key)
-        return True
+        return int(row["media_id"])
     if conn.execute("SELECT 1 FROM face_detections WHERE crop_key = ?",
                     (key,)).fetchone() is None:
         cache.enqueue_deletion(conn, cache.KIND_FACE_CROPS, key, reason="confirm")
-    return False
+    return None
+
+
+def _resolve_crop_errors(conn, media_ids: set[int], condition: str | None) -> None:
+    # Ошибка относится к целому кадру: одна вырезка не исправляет его,
+    # пока хотя бы одна другая всё ещё ждёт записи.
+    missing = ("SELECT 1 FROM face_detections "
+               "WHERE media_id = file_errors.media_id AND crop_key IS NULL")
+    if condition:
+        missing += " AND " + condition
+    now = utcnow()
+    conn.executemany("UPDATE file_errors SET resolved_at = ? WHERE media_id = ? "
+                     f"AND stage = ? AND resolved_at IS NULL AND NOT EXISTS ({missing})",
+                     [(now, media_id, CROP_STAGE) for media_id in media_ids])
 
 
 def publish_crops(conn, crops_root, staged: list[tuple[int, str, bytes]], *,
@@ -598,6 +612,8 @@ def publish_crops(conn, crops_root, staged: list[tuple[int, str, bytes]], *,
         return 0
 
     attached = 0
+    repaired_media: set[int] = set()
+    condition = None if keep_crops else NOT_CONFIRMED
     conn.execute("BEGIN IMMEDIATE")
     try:
         confirmed = set()
@@ -623,8 +639,12 @@ def publish_crops(conn, crops_root, staged: list[tuple[int, str, bytes]], *,
                                  errors.CROP_MISSING, True, None,
                                  f"вырезка лица {face_id} не записана: {exc}"))
                 continue
-            attached += _attach_crop(conn, face_id, key,
-                                     None if keep_crops else NOT_CONFIRMED)
+            media_id = _attach_crop(conn, face_id, key, condition)
+            if media_id is not None:
+                attached += 1
+                repaired_media.add(media_id)
+        if repaired_media:
+            _resolve_crop_errors(conn, repaired_media, condition)
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -786,16 +806,9 @@ def backfill_crops(config: Config, conn, *, limit: int | None = None,
             # прочитана в начале прохода, а подтверждение могло прийти за
             # часы до этого кадра.
             for face_id, key in written:
-                attached += _attach_crop(conn, face_id, key, NOT_CONFIRMED)
+                attached += _attach_crop(conn, face_id, key, NOT_CONFIRMED) is not None
             if attached:
-                # Строка ошибки закрывается только тогда, когда вырезка
-                # действительно легла на диск: иначе отчёт объявлял бы
-                # исправленным то, что осталось пустым. Закрывается раньше, чем
-                # записываются новые отказы, — иначе погасла бы и свежая строка.
-                conn.execute(
-                    "UPDATE file_errors SET resolved_at = ? WHERE media_id = ? "
-                    "AND stage = ? AND resolved_at IS NULL",
-                    (utcnow(), media_id, CROP_STAGE))
+                _resolve_crop_errors(conn, {media_id}, NOT_CONFIRMED)
             for ordinal, exc in failures:
                 record_error(conn, media_id=media_id, run_id=None,
                              rel_path=first["rel_path"], stage=CROP_STAGE,

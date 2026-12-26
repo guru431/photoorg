@@ -209,17 +209,22 @@ def case_sensitive(path: str | os.PathLike[str]) -> bool | None:
     """
     text = normalize(path)
     try:
-        names = os.listdir(text)
+        names = set(os.listdir(text))
     except OSError:
         return None
     for name in names:
         swapped = name.swapcase()
-        if swapped == name:
-            continue                       # цифры и знаки регистра не имеют
+        if swapped == name or swapped.swapcase() != name:
+            continue                       # нужна обратимая смена регистра
+        if swapped in names:
+            return True                    # два отдельных имени, даже у одного inode
         try:
-            return not posixpath.exists(posixpath.join(text, swapped))
+            os.lstat(posixpath.join(text, swapped))
+        except FileNotFoundError:
+            return True
         except OSError:
             return None
+        return False
     return None
 
 

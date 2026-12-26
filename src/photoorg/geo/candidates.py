@@ -559,26 +559,20 @@ def revoke_stale(conn, *, author: str = AUTHOR) -> int:
     EXIF и ручная привязка события этой командой не затрагиваются: они из даты
     кадра не выводились.
     """
-    items = [dict(row) for row in conn.execute(
-        "SELECT media_id, group_key FROM geo_candidates "
+    stale_ids = (
+        "SELECT media_id FROM geo_candidates "
         "WHERE status = ? AND date_stale = 1 "
-        "AND media_id IN (SELECT id FROM media_files WHERE state='indexed')",
-        (STATUS_CONFIRMED,))]
-    if not items:
-        return 0
-
-    ids = [item["media_id"] for item in items]
-    placeholders = ",".join("?" * len(ids))
-    conn.execute(
-        f"DELETE FROM geo_points WHERE source = ? AND media_id IN ({placeholders})",
-        (points_mod.SOURCE_TRACK, *ids))
-    conn.execute(
+        "AND media_id IN (SELECT id FROM media_files WHERE state='indexed')")
+    conn.execute(f"DELETE FROM geo_points WHERE source = ? AND media_id IN ({stale_ids})",
+                 (points_mod.SOURCE_TRACK, STATUS_CONFIRMED))
+    changed = conn.execute(
         f"UPDATE geo_candidates SET status = ?, author = NULL, decided_at = NULL "
-        f"WHERE media_id IN ({placeholders})", (STATUS_SUGGESTED, *ids))
-    audit(conn, action="geo-candidates-revoke-stale", object_type="geo_group",
-          object_id=None, old_value=None, new_value=str(len(ids)),
-          batch_id=uuid.uuid4().hex, author=author)
-    return len(ids)
+        f"WHERE media_id IN ({stale_ids})", (STATUS_SUGGESTED, STATUS_CONFIRMED)).rowcount
+    if changed:
+        audit(conn, action="geo-candidates-revoke-stale", object_type="geo_group",
+              object_id=None, old_value=None, new_value=str(changed),
+              batch_id=uuid.uuid4().hex, author=author)
+    return changed
 
 
 def reject_group(conn, group_key: str, *, author: str = AUTHOR) -> int:

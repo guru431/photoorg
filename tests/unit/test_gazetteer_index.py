@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -47,3 +48,19 @@ def test_index_without_its_tables_is_reported_not_shown_as_no_matches(tmp_path):
                  "center_lon REAL, radius_m REAL, member_count INTEGER, active INTEGER)")
     found = gazetteer.search(conn, tmp_path, "Москва")
     assert found["results"] == [] and "build-index" in found["problem"]
+
+
+def test_own_places_find_cyrillic_insensitively_and_apply_limit_after_matching():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE places (id INTEGER, name TEXT, center_lat REAL, "
+                     "center_lon REAL, radius_m REAL, member_count INTEGER, active INTEGER)")
+        conn.executemany("INSERT INTO places VALUES (?, ?, 55, 37, 100, ?, ?)", [
+            (1, "Дача", 2, 1),
+            (2, "Дача у реки", 5, 1),
+            (3, "Парк", 10, 1),
+            (4, "Дача старая", 20, 0),
+        ])
+        assert [row["title"] for row in gazetteer.own_places(conn, "ДАЧА", limit=1)] == [
+            "Дача у реки"]
+        assert gazetteer.own_places(conn, "%") == []

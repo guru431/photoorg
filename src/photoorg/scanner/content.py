@@ -165,7 +165,7 @@ def read_all(path: str) -> bytes:
     2026-09-26). Исключение то же, что у них, — `decode.MemoryBudgetExceeded`:
     общая таблица категорий уже относит его к `decode-memory`.
     """
-    with open(path, "rb", buffering=0) as handle:
+    with open(path, "rb") as handle:
         st_before = os.stat(handle.fileno())
         if st_before.st_size > MAX_IN_MEMORY_BYTES:
             # Импорт по месту: пакет `media` при загрузке тянет этот модуль.
@@ -174,10 +174,13 @@ def read_all(path: str) -> bytes:
             raise MemoryBudgetExceeded(
                 f"файл {st_before.st_size / 1024 / 1024:.0f} МБ при пределе на "
                 f"чтение в память {MAX_IN_MEMORY_BYTES / 1024 / 1024:.0f} МБ")
-        data = handle.read()
+        # Один лишний байт обнаруживает рост, не позволяя файлу занять
+        # больше памяти, пока между двумя stat меняется его размер.
+        data = handle.read(st_before.st_size + 1)
         st_after = os.stat(handle.fileno())
 
-    if st_after.st_size != st_before.st_size or st_after.st_mtime_ns != st_before.st_mtime_ns:
+    if (len(data) != st_before.st_size or st_after.st_size != st_before.st_size
+            or st_after.st_mtime_ns != st_before.st_mtime_ns):
         raise ChangedDuringRead("файл изменился во время чтения содержимого")
     return data
 

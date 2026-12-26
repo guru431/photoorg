@@ -507,6 +507,33 @@ def test_an_unverified_rollback_does_not_close_the_batch(indexed, conn,
     assert exifwrite.batch_of(conn, result.batch_id)["rolled_back_at"]
 
 
+def test_rollback_restores_an_item_whose_write_was_only_partly_verified(
+        indexed, conn, monkeypatch):
+    plan = exifwrite.plan(indexed, conn, [media_id_of(conn, "tagged.jpg")],
+                          kind=exifwrite.KIND_TAGS,
+                          values={"Artist": "Аня", "Copyright": "Пример"})
+    run = exifwrite._run
+
+    def partial_write(settings, args_path, **kwargs):
+        lines = args_path.read_text(encoding="utf-8").splitlines()
+        args_path.write_text("\n".join(line for line in lines
+                                        if not line.startswith("-Copyright=")) + "\n",
+                             encoding="utf-8")
+        return run(settings, args_path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exifwrite, "_run", partial_write)
+        result = exifwrite.apply(indexed, conn, plan)
+    [item] = exifwrite.items_of(conn, result.batch_id)
+    assert item["status"] == exifwrite.STATUS_MISMATCHED
+    assert item["sha256_after"] != item["sha256_before"]
+    assert exifwrite.batch_of(conn, result.batch_id)["can_rollback"]
+
+    back = exifwrite.rollback(indexed, conn, result.batch_id)
+    assert back.restored == 1 and back.ok
+    assert exifwrite.batch_of(conn, result.batch_id)["rolled_back_at"]
+
+
 def test_partial_rollback_changes_bytes_and_remains_retryable(indexed, conn,
                                                             monkeypatch):
     media_id = media_id_of(conn, "tagged.jpg")

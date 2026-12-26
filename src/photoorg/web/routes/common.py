@@ -226,8 +226,10 @@ def bbox_of(request: Request) -> tuple[float, float, float, float] | None:
         return None
     if not all(math.isfinite(value) for value in (west, south, east, north)):
         return None
-    if not (-90 <= south <= 90 and -90 <= north <= 90):
+    if not -90 <= south <= north <= 90:
         return None
+    # Leaflet отдаёт долготы соседней копии карты. Переход через антимеридиан
+    # учитывает _longitude_window при фильтрации галереи.
     if abs(west) > 540 or abs(east) > 540:
         return None
     return west, south, east, north

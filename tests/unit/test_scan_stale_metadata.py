@@ -84,6 +84,22 @@ def test_changed_file_with_failed_metadata_is_not_skipped_next_time(
         == result.run_id
 
 
+def test_refresh_preserves_existing_raw_metadata(
+        config, conn, archive_dir, jpeg_factory, monkeypatch):
+    jpeg_factory(archive_dir / "a.jpg")
+    monkeypatch.setattr(runner, "ExifToolPool", FakeTools)
+    result = runner.scan(config, conn)
+    media_id = conn.execute("SELECT id FROM media_files").fetchone()[0]
+    raw = '{"stored": true}'
+    conn.execute("UPDATE media_metadata SET raw_json = ?", (raw,))
+
+    values = runner.normalize({"EXIF:DateTimeOriginal": "2025:02:03 04:05:06"})
+    runner.write_metadata(conn, media_id, result.run_id, values)
+
+    row = conn.execute("SELECT datetime_original, raw_json FROM media_metadata").fetchone()
+    assert tuple(row) == ("2025-02-03T04:05:06", raw)
+
+
 def test_metadata_read_loss_pauses_and_files_are_retried(
         config, conn, archive_dir, jpeg_factory, monkeypatch):
     for name in ("a.jpg", "b.jpg", "c.jpg"):
@@ -107,14 +123,29 @@ def test_metadata_read_loss_pauses_and_files_are_retried(
     assert stopped.status == "paused-network"
     assert stopped.counters.pending_after_pause == 1
     assert [tuple(row) for row in conn.execute(
-        "SELECT stage, category, os_error_code FROM file_errors ORDER BY id"
-    )] == [("metadata", errors.ACCESS, errno.ENETUNREACH)] * 2
+        "SELECT stage, category, os_error_code, transient FROM file_errors ORDER BY id"
+    )] == [("metadata", errors.ACCESS, errno.ENETUNREACH, 1)] * 2
 
     monkeypatch.setattr(FakeTools, "answer", True)
     recovered = runner.scan(config, conn)
     assert recovered.status == "completed" and recovered.counters.indexed == 3
     assert conn.execute("SELECT COUNT(*) FROM file_errors WHERE resolved_at IS NULL"
                         ).fetchone()[0] == 0
+
+
+def test_repeated_access_error_keeps_latest_posix_classification(conn):
+    conn.execute("INSERT INTO archive_roots (id, unc_path, created_at) "
+                 "VALUES (1, 'test', 'fixed')")
+    conn.execute("INSERT INTO media_files (id, archive_root_id, rel_path, "
+                 "rel_path_key, state, first_seen_at) "
+                 "VALUES (1, 1, 'a.jpg', 'a.jpg', 'indexed', 'fixed')")
+
+    for code, transient, attempts in ((errno.EDOM, 0, 1), (errno.ETIMEDOUT, 1, 2)):
+        runner.record_error(conn, media_id=1, run_id=None, rel_path="a.jpg", stage="metadata",
+                            classified=errors.classify(OSError(code, "ошибка")))
+        row = conn.execute("SELECT category, os_error_code, transient, attempts "
+                           "FROM file_errors").fetchone()
+        assert tuple(row) == (errors.ACCESS, code, transient, attempts)
 
 
 def test_exiftool_error_record_does_not_supply_metadata(

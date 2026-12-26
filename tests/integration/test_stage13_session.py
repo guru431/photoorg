@@ -326,6 +326,27 @@ def test_old_page_and_mixed_batch_return_conflict_without_partial_labels(client,
     assert conn.execute("SELECT COUNT(*) FROM face_assignments").fetchone()[0] == 0
 
 
+def test_batch_confirmation_stays_successful_when_crop_cleanup_fails(client, conn, monkeypatch):
+    from photoorg.faces.tasks import snapshot
+    from photoorg.media import cache
+
+    face = add_face(conn, 1)
+    conn.execute("UPDATE face_detections SET crop_key='synthetic.jpg' WHERE id=?", (face,))
+    conn.commit()
+    row = conn.execute("SELECT * FROM face_detections WHERE id=?", (face,)).fetchone()
+
+    def fail_cleanup(*_args, **_kwargs):
+        raise OSError("каталог вырезок временно недоступен")
+
+    monkeypatch.setattr(cache, "sweep_deletions", fail_cleanup)
+    status, _, _ = client.post("/faces/confirm-batch", {
+        "person": "1", "face": [f"{face}|{snapshot(row)}"]})
+    assert status == 303
+    assert conn.execute("SELECT status FROM face_assignments WHERE face_id=?",
+                        (face,)).fetchone()["status"] == "confirmed"
+    assert cache.pending_deletions(conn) == 1
+
+
 def test_defer_survives_page_reload_and_can_be_cancelled(client, conn, monkeypatch):
     from photoorg.faces import tasks
     now = "2026-11-06T00:00:00+00:00"

@@ -125,6 +125,26 @@ def test_the_pair_has_one_order_only(marked):
     assert cooccurrence.summary(conn, 2, 1)["first_id"] == 1
 
 
+def test_the_pair_page_warns_when_its_event_list_is_truncated(client, marked):
+    conn = marked["conn"]
+    for media_id in range(10, 210):
+        path = f"synthetic\\event-{media_id}\\frame.jpg"
+        conn.execute(
+            "INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+            "state, first_seen_at) VALUES (?,1,?,?,'indexed',?)", (media_id, path, path, NOW))
+        conn.executemany(
+            "INSERT INTO face_assignments (media_id, geom_key, person_id, person_key, "
+            "status, source, author, created_at, updated_at) "
+            "VALUES (?,?,?,?, 'confirmed','manual','test',?,?)",
+            [(media_id, str(person), person, person, NOW, NOW) for person in (1, 2)])
+    conn.commit()
+    found = cooccurrence.summary(conn, 1, 2)
+    assert len(found["events"]) == 200 and found.get("events_truncated")
+    status, _, page = client.get("/together/1-2")
+    assert status == 200
+    assert "Показаны первые 200 событий." in page.decode("utf-8")
+
+
 def test_a_threshold_hides_the_single_meeting(marked):
     rows = cooccurrence.pairs(marked["conn"], min_media=2)
     assert pair_of(rows, 1, 3) is None

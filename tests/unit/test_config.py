@@ -287,6 +287,15 @@ def test_web_socket_requires_allowed_hosts(archive_dir, project, make_config):
         config_mod.load(project / "config.toml", project_root=project)
 
 
+@pytest.mark.parametrize("value", ["photo.example.org", [1]])
+def test_web_allowed_hosts_must_be_an_array_of_strings(archive_dir, project, make_config, value):
+    make_config(project / "config.toml", archive_dir, project,
+                web={"socket": "/run/photoorg/web.sock", "token": TOKEN,
+                     "allowed_hosts": value})
+    with pytest.raises(ConfigError, match=r"\[web\]\.allowed_hosts"):
+        config_mod.load(project / "config.toml", project_root=project)
+
+
 def test_web_root_path_must_start_with_slash(archive_dir, project, make_config):
     make_config(project / "config.toml", archive_dir, project,
                 web={"socket": "/run/photoorg/web.sock", "root_path": "photos",

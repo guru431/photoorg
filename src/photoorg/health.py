@@ -112,7 +112,7 @@ def save_snapshot(conn, checks: list[doctor.Check]) -> str:
 
 
 def load_snapshot(conn) -> dict:
-    """Снимок или пустой словарь. Испорченный JSON — это «снимка нет»."""
+    """Читает сохранённый снимок проверок."""
     raw = db.get_state(conn, SNAPSHOT_KEY)
     if not raw:
         return {}
@@ -120,15 +120,18 @@ def load_snapshot(conn) -> dict:
         payload = json.loads(raw)
     except ValueError:
         return {}
-    return payload if isinstance(payload, dict) else {}
+    if (not isinstance(payload, dict) or not isinstance(payload.get("checked_at", ""), str)
+            or not isinstance(payload.get("checks"), dict)):
+        return {}
+    return payload
 
 
 def _from_snapshot(snapshot: dict, name: str, *, key: str, group: str,
                    title: str, action: str) -> Card:
-    checks = snapshot.get("checks") or {}
-    entry = checks.get(name)
+    checks = snapshot.get("checks")
+    entry = checks.get(name) if isinstance(checks, dict) else None
     checked_at = snapshot.get("checked_at")
-    if entry is None:
+    if not isinstance(entry, dict) or not isinstance(entry.get("message", ""), str):
         return Card(key=key, group=group, title=title, status=UNKNOWN,
                     summary=f"проверка «{name}» не выполнялась — снимка нет",
                     action="photoorg doctor", source="snapshot")
@@ -153,8 +156,9 @@ def snapshot_age_card(snapshot: dict) -> Card:
                             "половина карточек ниже пуста именно поэтому",
                     action="photoorg doctor")
     try:
-        age = datetime.now() - datetime.fromisoformat(moment)
-    except ValueError:
+        checked = datetime.fromisoformat(moment)
+        age = datetime.now(tz=checked.tzinfo) - checked
+    except (TypeError, ValueError):
         return Card(key="snapshot", group="data", title="Снимок проверок",
                     status=UNKNOWN, summary=f"время снимка не разбирается: {moment}",
                     action="photoorg doctor")
@@ -185,7 +189,15 @@ def load_drill(conn) -> dict:
         payload = json.loads(raw)
     except ValueError:
         return {}
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
+        return {}
+    if any(not isinstance(payload.get(key, ""), str) for key in ("checked_at", "backup")):
+        return {}
+    for key in ("problems", "notes"):
+        entries = payload.get(key, [])
+        if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+            return {}
+    return payload
 
 
 def drill_card(drill: dict) -> Card:
@@ -205,8 +217,9 @@ def drill_card(drill: dict) -> Card:
                     summary=f"последняя попытка не удалась: {problems}",
                     action=action, checked_at=moment, details=drill)
     try:
-        age = datetime.now() - datetime.fromisoformat(moment)
-    except ValueError:
+        checked = datetime.fromisoformat(moment)
+        age = datetime.now(tz=checked.tzinfo) - checked
+    except (TypeError, ValueError):
         # Неразбираемое время — это «неизвестно когда», а не «только что»:
         # `timedelta(0)` показывал карточку зелёной с непроверяемым временем и
         # расходился с `snapshot_age_card`, которая в том же положении честно

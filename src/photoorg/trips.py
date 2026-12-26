@@ -218,7 +218,7 @@ def guarded_route(conn, trip: Trip) -> list[list[dict]]:
 
     rules = zones_mod.load(conn)
     if not rules:
-        return [list(trip.points)] if trip.points else []
+        return [[{**point, "zone": None} for point in trip.points]] if trip.points else []
 
     segments: list[list[dict]] = []
     current: list[dict] = []

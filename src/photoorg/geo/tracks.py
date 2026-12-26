@@ -689,6 +689,7 @@ def deduplicate(conn) -> int:
                   conn.execute("SELECT id, priority FROM track_sources "
                                "WHERE active = 1")}
     if len(priorities) < 2:
+        conn.execute("UPDATE track_sources SET duplicates = 0 WHERE duplicates <> 0")
         return 0
 
     window: deque = deque()

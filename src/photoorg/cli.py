@@ -2539,6 +2539,8 @@ def cmd_geo_verify_write(config: Config, args: argparse.Namespace) -> int:
 # --- places -----------------------------------------------------------------
 
 def _places_write(config: Config, operation):
+    if not config.storage.database.is_file():
+        raise review.ReviewError("База не создана — запустите photoorg init")
     with (locking.WriterLock(config.storage.lock_file, purpose="places"),
           closing(db.connect(config.storage.database)) as conn, conn):
         conn.execute("BEGIN IMMEDIATE")
@@ -2572,9 +2574,6 @@ def cmd_places_list(config: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_places_add(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
     try:
         place_id = _places_write(config, lambda conn: geo.places.add_place(
             conn, args.name, args.lat, args.lon, args.radius,
@@ -3351,6 +3350,9 @@ def cmd_story_export(config: Config, args: argparse.Namespace) -> int:
                               or args.dry_run):
         print("Отказ: --captions, --budget-mb и --dry-run относятся к --previews", file=sys.stderr)
         return EXIT_ERROR
+    if not config.storage.database.is_file():
+        print("База не создана — запустите photoorg init", file=sys.stderr)
+        return EXIT_ERROR
     conn = db.connect(config.storage.database, read_only=True)
     try:
         found = stories.manifest(conn, args.id)
@@ -3478,6 +3480,9 @@ def cmd_privacy_exports(config: Config, args: argparse.Namespace) -> int:
     """
     from .geo import zones as zones_mod  # noqa: PLC0415 — geo тянет геометрию
 
+    if not config.storage.database.is_file():
+        print("База не создана — запустите photoorg init", file=sys.stderr)
+        return EXIT_ERROR
     conn = db.connect(config.storage.database, read_only=True)
     try:
         current = zones_mod.policy_version(zones_mod.load(conn))
@@ -3719,11 +3724,19 @@ def cmd_privacy_wipe(config: Config, args: argparse.Namespace) -> int:
 # --- inventory --------------------------------------------------------------
 
 def cmd_inventory(config: Config, args: argparse.Namespace) -> int:
+    try:
+        bench_workers = [int(value) for value in args.bench_workers.split(",")]
+    except ValueError:
+        bench_workers = []
+    if not bench_workers or any(workers < 1 for workers in bench_workers):
+        print("Отказ: --bench-workers требует положительные целые числа через запятую",
+              file=sys.stderr)
+        return EXIT_CONFIG
     report_path, json_path = inventory.run(
         config,
         sample_size=args.sample_size,
         bench_files=args.bench_files,
-        bench_workers=[int(x) for x in args.bench_workers.split(",")],
+        bench_workers=bench_workers,
         skip_bench=args.skip_bench,
         seed=args.seed,
     )
@@ -4428,6 +4441,9 @@ def cmd_reconcile(config: Config, args: argparse.Namespace) -> int:
     """
     from . import completeness, reconcile, scratch  # noqa: PLC0415
 
+    if (args.mark or args.session) and not config.storage.database.is_file():
+        print("База не создана — запустите photoorg init", file=sys.stderr)
+        return EXIT_ERROR
     space = workspace.of_config(config)
     try:
         external = scratch.config_of(config.project_root, args.source)
@@ -4534,19 +4550,14 @@ def cmd_reconcile(config: Config, args: argparse.Namespace) -> int:
         # (FINDINGS, 2026-08-15).
         try:
             month = reconcile.check_month(args.mark)
-        except reconcile.RangeError as exc:
+            # Короткая ручная отметка сериализуется транзакцией SQLite.
+            with closing(db.connect(config.storage.database)) as target_conn, target_conn:
+                target_conn.execute("BEGIN IMMEDIATE")
+                completeness.add_note(target_conn, start_month=month, end_month=month,
+                                      note=reconcile.note_text(found), author=review.AUTHOR)
+        except (reconcile.RangeError, review.ReviewError, OSError, sqlite3.Error) as exc:
             print(f"Отказ: {exc}", file=sys.stderr)
             return EXIT_ERROR
-        target_conn = db.connect(config.storage.database)
-        try:
-            target_conn.execute("BEGIN IMMEDIATE")
-            completeness.add_note(target_conn, start_month=month,
-                                  end_month=month,
-                                  note=reconcile.note_text(found),
-                                  author=review.AUTHOR)
-            target_conn.commit()
-        finally:
-            target_conn.close()
         print(f"\nВ календаре за {month} оставлена отметка о проверке "
               "источника. Пропуск при этом остаётся пропуском: сверка "
               "объясняет его, а не закрывает.")
@@ -4820,7 +4831,7 @@ def cmd_accept(config: Config, args: argparse.Namespace) -> int:
         print("База не создана — запустите photoorg init", file=sys.stderr)
         return EXIT_ERROR
 
-    read_only = not (args.note or args.revoke)
+    read_only = args.note is None and not args.revoke
     conn = db.connect(config.storage.database, read_only=read_only)
     try:
         if read_only:
@@ -5710,10 +5721,11 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_text in (("preview", "показать, что будет записано"),
                             ("write", "записать в оригиналы (нужен --yes)")):
         target = exif_sub.add_parser(name, help=help_text)
-        target.add_argument("--media", default=None,
-                            help="идентификаторы кадров через запятую")
-        target.add_argument("--folder", default=None,
-                            help="папка архива целиком")
+        selection = target.add_mutually_exclusive_group()
+        selection.add_argument("--media", default=None,
+                               help="идентификаторы кадров через запятую")
+        selection.add_argument("--folder", default=None,
+                               help="папка архива целиком")
         target.add_argument("--limit", type=int, default=500,
                             help="потолок выборки по папке")
         what = target.add_mutually_exclusive_group()

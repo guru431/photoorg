@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from types import SimpleNamespace
 
-from photoorg import crossref, db, workspace
-from photoorg.faces import identity, lab, people, suggest, tasks, validation
+from photoorg import crossref, db, errors, workspace
+from photoorg.faces import identity, lab, people, runner, suggest, tasks, validation
 from photoorg.review import ReviewError
 from photoorg.web import queries, session
 from photoorg.web.routes import actions
@@ -132,6 +132,25 @@ def test_deferral_persists_relinks_expires_and_preserves_answers(catalog, monkey
     assert [tuple(item) for item in conn.execute("SELECT * FROM face_assignments")] == original_answers
     assert [tuple(item) for item in conn.execute("SELECT * FROM validation_manifest")] == held
     assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action IN ('face-defer','face-resume')").fetchone()[0] == 2
+
+
+def test_detection_closes_crop_errors_only_after_all_required_crops_land(catalog, tmp_path):
+    conn, _ = catalog
+    conn.execute("UPDATE face_detections SET media_id=5, ordinal=1 WHERE id=6")
+    runner.record_error(conn, media_id=5, run_id=None, rel_path="event5/a.jpg",
+                        stage=runner.CROP_STAGE,
+                        classified=errors.Classified(errors.CROP_MISSING, True, None, "old failure"))
+    conn.commit()
+    root = tmp_path / "crops"
+    counters = runner.FaceCounters()
+    keys = [runner.cache.face_crop_key(5, ordinal, runner.CROP_VERSION) for ordinal in range(2)]
+    unresolved = "SELECT COUNT(*) FROM file_errors WHERE stage = ? AND resolved_at IS NULL"
+
+    assert runner.publish_crops(conn, root, [(5, keys[0], b"first")], counters=counters) == 1
+    assert conn.execute(unresolved, (runner.CROP_STAGE,)).fetchone()[0] == 1
+
+    assert runner.publish_crops(conn, root, [(6, keys[1], b"second")], counters=counters) == 1
+    assert conn.execute(unresolved, (runner.CROP_STAGE,)).fetchone()[0] == 0
 
 
 def test_undo_never_restores_a_reused_detection_id_from_another_media(catalog):

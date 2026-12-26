@@ -46,6 +46,39 @@ def test_story_list_explains_how_to_initialize_database(config, capsys):
     assert "photoorg init" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", [
+    ["places", "rename", "1", "Парк"], ["places", "radius", "1", "100"],
+    ["places", "merge", "1", "2"], ["places", "split", "1"],
+    ["story", "export", "1"], ["privacy", "exports"],
+    ["reconcile", "s-flash", "--mark", "2026-11"],
+    ["reconcile", "s-flash", "--session", "2026-11"],
+])
+def test_catalog_commands_refuse_to_open_a_missing_database(config, capsys, command):
+    args = cli.build_parser().parse_args(command)
+    assert cli.dispatch(config, args) == cli.EXIT_ERROR
+    assert "photoorg init" in capsys.readouterr().err
+    assert not config.storage.database.exists()
+
+
+@pytest.mark.parametrize("workers", ["", "1,two", "1,0", "-1,2"])
+def test_inventory_refuses_invalid_worker_counts(config, capsys, monkeypatch, workers):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Замер не должен запускаться с недопустимым числом потоков")
+
+    monkeypatch.setattr(cli.inventory, "run", unexpected)
+    args = SimpleNamespace(bench_workers=workers, sample_size=1, bench_files=1,
+                           skip_bench=False, seed=1)
+    assert cli.cmd_inventory(config, args) == cli.EXIT_CONFIG
+    assert "--bench-workers" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["preview", "write"])
+def test_exif_refuses_two_target_selectors(command):
+    with pytest.raises(SystemExit) as error:
+        cli.build_parser().parse_args(["exif", command, "--media", "1", "--folder", "2025"])
+    assert error.value.code == 2
+
+
 def test_exif_folder_selection_respects_the_directory_boundary():
     conn = db.connect(":memory:")
     try:
@@ -63,6 +96,12 @@ def test_accept_rejects_conflicting_options():
     with pytest.raises(SystemExit) as error:
         cli.build_parser().parse_args(["accept", "--note", "проверено", "--revoke"])
     assert error.value.code == 2
+
+
+def test_empty_accept_note_is_refused_as_a_write(catalog, capsys):
+    args = cli.build_parser().parse_args(["accept", "--note", ""])
+    assert cli.cmd_accept(catalog, args) == cli.EXIT_ERROR
+    assert "пояснени" in capsys.readouterr().err
 
 
 def test_empty_track_source_selection_cannot_start_a_full_import(catalog, monkeypatch, capsys):

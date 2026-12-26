@@ -12,7 +12,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from photoorg import privacy
+from photoorg import privacy, purge
+
+
+def test_malformed_receipt_reports_the_file_and_purge_error(tmp_path):
+    path = tmp_path / "receipt.json"
+    path.write_text('{"version":', encoding="utf-8")
+    with pytest.raises(purge.PurgeError, match="receipt.json"):
+        privacy.read_receipt(path)
 
 
 @pytest.mark.parametrize("alias", ["../../outside", "a/b", "a\\b", "P:01", "что?<>|*\""])

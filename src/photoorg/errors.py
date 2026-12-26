@@ -30,7 +30,7 @@ CASE_COLLISION = "case-collision"
 
 # Признак transient задаётся категорией, а не догадкой на месте.
 TRANSIENT_BY_CATEGORY = {
-    ACCESS: False,              # уточняется по коду Windows, см. classify()
+    ACCESS: False,              # ошибки ОС разбирает classify()
     DISAPPEARED: False,
     CORRUPT: False,
     UNSUPPORTED: False,
@@ -160,7 +160,6 @@ def classify(exc: BaseException, *, stage: str = "scan") -> Classified:
     return Classified(METADATA_ERROR, False, code, message)
 
 
-def is_transient(category: str, os_error_code: int | None = None) -> bool:
-    if os_error_code in NETWORK_ERROR_CODES or os_error_code in BUSY_ERROR_CODES:
-        return True
+def is_transient(category: str) -> bool:
+    """Временность категории без ошибки ОС. Для исключений используйте classify()."""
     return TRANSIENT_BY_CATEGORY.get(category, False)

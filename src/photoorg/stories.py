@@ -36,6 +36,7 @@ r"""Семейные истории: компактная подборка ка�
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from .db import utcnow
 from .dedup.phash import hamming
@@ -235,17 +236,14 @@ def _frames(conn, condition: str, params: list, *, best_only: bool) -> list[Fram
 # --- отбор -------------------------------------------------------------------
 
 def _seconds(value: str | None) -> float | None:
-    """Время кадра в секундах. Разбор строгий по формату индекса, без dateutil."""
+    """Календарные секунды по локальному времени съёмки."""
     if not value or len(value) < 19:
         return None
     try:
-        year, month, day = int(value[0:4]), int(value[5:7]), int(value[8:10])
-        hour, minute, second = int(value[11:13]), int(value[14:16]), int(value[17:19])
+        moment = datetime.fromisoformat(value)
     except ValueError:
         return None
-    # Календарь здесь не нужен: величина используется только как разность внутри
-    # одной области, а не как дата. Приближение «месяц = 31 день» этого не портит.
-    return (((year * 372 + month * 31 + day) * 24 + hour) * 60 + minute) * 60 + second
+    return ((moment.toordinal() * 24 + moment.hour) * 60 + moment.minute) * 60 + moment.second
 
 
 def _quality_ranks(frames: list[Frame]) -> dict[int, float]:

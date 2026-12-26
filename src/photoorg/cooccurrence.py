@@ -172,7 +172,10 @@ def pair_years(conn, first: int, second: int) -> list[dict]:
     return [dict(row) for row in conn.execute(BY_YEAR, (second, first))]
 
 
-def pair_events(conn, first: int, second: int, *, limit: int = 200) -> list[dict]:
+PAIR_EVENT_LIMIT = 200
+
+
+def pair_events(conn, first: int, second: int, *, limit: int = PAIR_EVENT_LIMIT) -> list[dict]:
     """Совместные кадры пары по событиям (папкам).
 
     Ключ события считается в Python, а не выражением `lower()` SQLite: то
@@ -196,15 +199,16 @@ def pair_media(conn, first: int, second: int) -> int:
 
 
 def summary(conn, first: int, second: int) -> dict:
-    """Всё о паре сразу: годы, события и имена. Ничего не решает и не называет."""
+    """Годы, имена и ограниченный список событий с отметкой об усечении."""
     first, second = _ordered(first, second)
     years = pair_years(conn, first, second)
-    events = pair_events(conn, first, second)
+    events = pair_events(conn, first, second, limit=PAIR_EVENT_LIMIT + 1)
     return {
         "first_id": first, "second_id": second,
         "names": names(conn, (first, second)),
         "years": years,
-        "events": events,
+        "events": events[:PAIR_EVENT_LIMIT],
+        "events_truncated": len(events) > PAIR_EVENT_LIMIT,
         "media": pair_media(conn, first, second),
         "undated": sum(int(row["media"]) for row in years if not row["year"]),
     }

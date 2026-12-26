@@ -490,6 +490,8 @@ def test_deduplication_is_recomputed_from_scratch(conn):
     conn.commit()
     assert conn.execute("SELECT COUNT(*) AS n FROM track_points WHERE duplicate = 1 "
                         "AND track_source_id = ?", (loser,)).fetchone()["n"] == 0
+    assert conn.execute("SELECT duplicates FROM track_sources WHERE id = ?",
+                        (loser,)).fetchone()["duplicates"] == 0
 
 
 # --- индекс поиска -----------------------------------------------------------

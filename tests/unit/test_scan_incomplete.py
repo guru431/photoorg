@@ -1,9 +1,46 @@
 """Непрочитанная область обхода не служит доказательством исчезновения кадров."""
 
+from contextlib import closing
+
 import pytest
 
 from photoorg import db
 from photoorg.scanner import runner, walk
+
+
+def test_scan_report_excludes_other_roots(config):
+    with closing(db.connect(":memory:")) as conn:
+        db.apply_migrations(conn)
+        conn.executemany("INSERT INTO archive_roots (id, unc_path, created_at) "
+                         "VALUES (?, ?, 'fixed')", [(1, 'main'), (2, 'other')])
+        conn.executemany("INSERT INTO scan_runs (id, archive_root_id, mode, app_version, "
+                         "started_at, status) VALUES (?, ?, 'metadata-only', 'test', 'fixed', "
+                         "'completed')", [(1, 1), (2, 2), (3, 1)])
+        conn.executemany("INSERT INTO media_files (id, archive_root_id, rel_path, "
+                         "rel_path_key, state, first_seen_at) VALUES (?, ?, ?, ?, ?, 'fixed')",
+                         [(1, 1, 'keep.jpg', 'keep.jpg', 'indexed'),
+                          (2, 2, 'other.jpg', 'other.jpg', 'missing')])
+        conn.executemany("INSERT INTO media_metadata (media_id, datetime_source, "
+                         "gps_latitude, updated_at) VALUES (?, ?, ?, 'fixed')",
+                         [(1, 'exif', 1), (2, 'folder', 2)])
+        conn.executemany("INSERT INTO file_errors (media_id, scan_run_id, rel_path, stage, "
+                         "category, transient, first_seen_at, last_seen_at) "
+                         "VALUES (?, ?, ?, 'test', ?, 0, 'fixed', 'fixed')",
+                         [(1, None, 'keep.jpg', 'corrupt'),
+                          (None, 3, 'keep-directory', 'access'),
+                          (2, None, 'other.jpg', 'corrupt'),
+                          (None, 2, 'other-directory', 'access')])
+        result = runner.ScanResult(1, "completed", runner.Counters())
+        report = runner.write_report(config, conn, result).read_text(encoding="utf-8")
+
+    assert "Источник: `main`" in report
+    assert "| indexed | 1 |" in report and "| missing | 1 |" not in report
+    assert "| exif | 1 |" in report and "| folder |" not in report
+    assert "Фотографий с координатами: **1**" in report
+    assert "| corrupt | постоянная | 1 |" in report
+    assert "| access | постоянная | 1 |" in report
+    assert "`keep.jpg`" in report and "`keep-directory`" in report
+    assert "`other.jpg`" not in report and "`other-directory`" not in report
 
 
 def test_empty_walk_over_known_archive_is_incomplete(config, monkeypatch):

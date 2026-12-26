@@ -130,13 +130,14 @@ def test_exception_text_is_redacted_too(tmp_path, missing):
 
 def test_structured_context_is_written_as_fields(tmp_path):
     logger = applog.setup(tmp_path / "logs", quiet=True)
-    applog.event(logger, logging.INFO, "scan finished", media_id=42, errors=0)
+    applog.event(logger, logging.INFO, "scan finished", media_id=42, errors=0, seconds=0.9234)
     for handler in logger.handlers:
         handler.flush()
 
     record = read_lines(next((tmp_path / "logs").glob("*.jsonl")))[-1]
     assert record["media_id"] == 42
     assert record["errors"] == 0
+    assert record["seconds"] == 0.9234
 
 
 @pytest.mark.parametrize("archive,database,extra", [

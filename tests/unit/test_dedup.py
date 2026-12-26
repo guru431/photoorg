@@ -291,3 +291,34 @@ def test_a_file_grown_since_the_scan_is_still_hashed(tmp_path, monkeypatch):
 
     assert signature.content_hash == hashlib.sha256(b"x" * 100).hexdigest()
     assert signature.phash is None
+
+
+def test_interrupted_signature_block_rolls_back_before_final_commit(tmp_path, monkeypatch):
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from photoorg import db
+    from photoorg.dedup import runner
+
+    def interrupting_results():
+        yield 1, "a.jpg", runner.Signature("test-hash", "0")
+        raise KeyboardInterrupt
+
+    def exact_phase(self, run_id):
+        self._write_signatures(run_id, interrupting_results(), with_phash=True)
+
+    with closing(db.connect(tmp_path / "catalog.sqlite3")) as conn:
+        db.apply_migrations(conn)
+        conn.execute("INSERT INTO archive_roots (id, unc_path, created_at) "
+                     "VALUES (1, 'synthetic', 'then')")
+        conn.execute("INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+                     "state, first_seen_at) VALUES (1, 1, 'a.jpg', 'a.jpg', 'indexed', 'then')")
+        conn.commit()
+        monkeypatch.setattr(runner.Deduplicator, "exact_phase", exact_phase)
+        config = SimpleNamespace(archive=SimpleNamespace(path=tmp_path))
+
+        with pytest.raises(KeyboardInterrupt):
+            runner.Deduplicator(config, conn).run(near=False, near_distance=0, restart=False)
+
+        assert tuple(conn.execute("SELECT content_hash, phash FROM media_files").fetchone()) == (None, None)
+        assert conn.execute("SELECT status FROM analysis_runs").fetchone()[0] == "interrupted"

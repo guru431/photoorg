@@ -132,6 +132,13 @@ def test_an_undeterminable_directory_is_not_an_answer(tmp_path):
     assert paths.case_sensitive(str(digits)) is None
 
 
+def test_listed_case_variants_are_distinct_names(monkeypatch):
+    monkeypatch.setattr(paths.os, "listdir", lambda _: ["A.jpg", "a.JPG"])
+    monkeypatch.setattr(paths.os, "lstat", lambda _: object())
+
+    assert paths.case_sensitive("/archive") is True
+
+
 def test_dot_dot_escape_is_resolved_before_containment_check():
     escaped = ARCHIVE + "/2020/../../../Shared"
     assert paths.is_within(escaped, ARCHIVE) is False

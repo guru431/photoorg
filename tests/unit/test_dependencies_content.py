@@ -76,6 +76,22 @@ def test_preview_counts_a_cross_chunk_series_and_group_once(conn):
     assert impacts["series"].detail == "из них решений человека: 1"
 
 
+def test_preview_counts_prototypes_tied_to_edited_frames(conn):
+    from photoorg.faces import people  # noqa: PLC0415
+
+    person = people.add_person(conn, "Синтетический человек")
+    conn.execute("INSERT INTO face_detections (id, media_id, analysis_run_id, ordinal, "
+                 "bbox_x, bbox_y, bbox_w, bbox_h, landmarks, det_score, quality_bin, created_at) "
+                 "VALUES (1, 1, 1, 0, 0, 0, 0.1, 0.1, '[]', 0.9, 'high', 'then')")
+    conn.execute("INSERT INTO person_prototypes (person_id, face_id, interval_start, "
+                 "interval_end, origin, analysis_run_id, created_at) "
+                 "VALUES (?, 1, 2020, 2021, 'manual', 1, 'then')", (person,))
+
+    impact = {item.node.key: item for item in dependencies.preview_dates(conn, [1])}
+    assert impact["prototypes"].affected == 1
+    assert impact["prototypes"].detail == "решений человека среди них нет"
+
+
 def test_cache_survives_new_connections_and_invalidates_on_an_old_row_edit(conn):
     first = dependencies.input_fingerprint(conn, "dates")
     database = conn.execute("PRAGMA database_list").fetchone()[2]

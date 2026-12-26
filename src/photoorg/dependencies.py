@@ -364,6 +364,10 @@ PREVIEW_QUERIES = {
         "SELECT DISTINCT g.id AS affected, 0 AS confirmed "
         "FROM duplicate_groups g JOIN duplicate_members m ON m.group_id = g.id "
         "WHERE m.media_id IN ({placeholders})"),
+    "prototypes": (
+        "SELECT p.id AS affected, 0 AS confirmed FROM person_prototypes p "
+        "JOIN face_detections d ON d.id = p.face_id "
+        "WHERE d.media_id IN ({placeholders})"),
 }
 
 CHUNK = 400
