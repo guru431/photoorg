@@ -327,6 +327,10 @@ def offline_card(config) -> Card:
                     summary="выключен в конфигурации — внешние обращения не "
                             "блокируются",
                     action='[processing] offline = true в config.toml')
+    if tiles == "pack":
+        return Card(key="offline", group="privacy", title="Офлайн-режим", status=OK,
+                    summary="включён, подложка карты берётся из локального пакета",
+                    action="")
     if tiles and tiles != "none":
         return Card(key="offline", group="privacy", title="Офлайн-режим",
                     status=WARN,

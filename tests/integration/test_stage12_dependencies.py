@@ -26,6 +26,7 @@ import pytest
 
 from photoorg import db, dependencies
 from photoorg.config import load, writable_dirs
+from photoorg.quality import face_runner
 from photoorg.review import SCOPE_FOLDER, KIND_SHIFT, add_override
 
 from ..conftest import Client, serve
@@ -145,6 +146,26 @@ def test_unstamped_result_is_unknown_not_fresh(conn, archive):
     found = {item.node.key: item for item in dependencies.state(conn)}
     assert found["series"].status == "unknown"
     assert found["series"].rows == 1
+
+
+def test_face_quality_stage_stamps_a_completed_run(config, conn, archive):
+    def quality_state():
+        return next(item.status for item in dependencies.state(conn)
+                    if item.node.key == "quality-faces")
+
+    assert quality_state() == "unknown"
+    result = face_runner.analyze_faces(config, conn)
+    assert result.status == "completed"
+    assert quality_state() == "fresh"
+    run_id = open_run(conn, "faces")
+    conn.execute("INSERT INTO face_detections (media_id, analysis_run_id, ordinal, bbox_x, "
+                 "bbox_y, bbox_w, bbox_h, landmarks, det_score, quality_bin, created_at) "
+                 "VALUES (?, ?, 0, .1, .1, .2, .2, '[]', .9, 'high', 'fixed')",
+                 (archive[0], run_id))
+    conn.execute("INSERT INTO face_embeddings (face_id, vector, dim, model_name, model_sha256, "
+                 "preprocessing_id) VALUES (last_insert_rowid(), X'0000803F', 1, 'test', 'A', 'p')")
+    conn.commit()
+    assert quality_state() == "stale"
 
 
 def test_stamp_then_change_makes_only_dependents_stale(conn, archive):

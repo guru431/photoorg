@@ -106,11 +106,25 @@ def prefix_of(request) -> str:
     return outward(request, f"/a/{archive_id_of(request)}")
 
 
+STATUS_MESSAGES = {
+    "face-label": "Решение о лице записано.",
+    "face-defer": "Лицо отложено.",
+    "event-name": "Название события сохранено.",
+    "date-shift": "Сдвиг даты применён.",
+    "date-revoke": "Коррекция даты отменена.",
+    "date-mtime": "Даты кадров обновлены.",
+    "reconcile": "Решение о сверке записано.",
+}
+
+
 def context(request, *, title: str, search_value: str = "") -> dict:
     """Общая часть контекста: кто мы, какой архив открыт, куда ведёт навигация."""
     app = request.app.state.application
     archive_id = archive_id_of(request)
     root = root_of(request)
+    path = request.url.path
+    current_path = path if root and (path == root or path.startswith(root + "/")) else root + path
+    current_url = current_path + (f"?{request.url.query}" if request.url.query else "")
     return {
         "title": title,
         "archive_id": archive_id,
@@ -120,7 +134,9 @@ def context(request, *, title: str, search_value: str = "") -> dict:
         "prefix": f"{root}/a/{archive_id}",
         # Тоже с префиксом: разметка сравнивает его с `prefix ~ "/gallery"`,
         # и без префикса подсветка навигации перестала бы совпадать.
-        "current_path": f"{root}{request.url.path}",
+        "current_path": current_path,
+        "current_url": current_url,
+        "status_message": STATUS_MESSAGES.get(request.query_params.get("ok")),
         "archives": app.ordered,
         "csrf": app.session.csrf,
         "search_value": search_value,

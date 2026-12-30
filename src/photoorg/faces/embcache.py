@@ -21,7 +21,11 @@ r"""Кэш матрицы эмбеддингов на диске (этап 1b).
 from __future__ import annotations
 
 import hashlib
+import mmap
 import os
+import sqlite3
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +48,10 @@ FROM face_embeddings e JOIN face_detections d ON d.id = e.face_id
 ORDER BY e.face_id
 """
 
+_MARKS: OrderedDict[tuple, str] = OrderedDict()
+_MARKS_LOCK = threading.Lock()
+_MARK_LIMIT = 32
+
 
 @dataclass(frozen=True)
 class Matrix:
@@ -63,12 +71,105 @@ class Matrix:
 def fingerprint(conn) -> str:
     """Отпечаток состава и поколения векторов без чтения биометрических BLOB."""
     digest = hashlib.sha256()
+    digest.update(f"revision={_revision(conn)}\n".encode())
     # COUNT/MAX не различали замену последних детекций: SQLite повторно выдаёт
     # их id, и при той же модели кэш возвращал прежние векторы. Эмбеддинги
     # создаются вместе с детекцией; новый analysis_run_id различает поколения.
     for row in conn.execute(FINGERPRINT_QUERY):
         digest.update((repr(tuple(row)) + "\n").encode())
     return digest.hexdigest()[:16]
+
+
+def _revision(conn) -> int | None:
+    try:
+        row = conn.execute("SELECT revision FROM dependency_input_revisions "
+                           "WHERE input = 'faces-model'").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            raise
+        return None
+    return int(row[0]) if row else None
+
+
+def _cached_mark(conn) -> str:
+    """Кэширует только отпечаток уже открытого снимка чтения веб-запроса."""
+    revision = _revision(conn)
+    database = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not database or revision is None:
+        return fingerprint(conn)
+    try:
+        current = Path(database).stat()
+    except OSError:
+        return fingerprint(conn)
+    key = (database, current.st_dev, current.st_ino, current.st_mtime_ns, revision)
+    with _MARKS_LOCK:
+        mark = _MARKS.get(key)
+        if mark is not None:
+            _MARKS.move_to_end(key)
+            return mark
+    mark = fingerprint(conn)
+    with _MARKS_LOCK:
+        _MARKS[key] = mark
+        if len(_MARKS) > _MARK_LIMIT:
+            _MARKS.popitem(last=False)
+    return mark
+
+
+def _array_header(handle):
+    version = np.lib.format.read_magic(handle)
+    if version == (1, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_1_0(handle)
+    elif version == (2, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_2_0(handle)
+    else:
+        raise ValueError("неизвестная версия формата кэша")
+    if fortran:
+        raise ValueError("неверный порядок данных кэша")
+    return shape, dtype, handle.tell()
+
+
+def cached_top(conn, cache: Path, probe: np.ndarray, *, exclude: int | None,
+               limit: int) -> list[tuple[float, int]] | None:
+    """Читает готовую матрицу в снимке SQLite. Отображение живёт один запрос."""
+    try:
+        local = root(cache).resolve(strict=True)
+    except OSError:
+        return None
+    # Потеря SMB при доступе к mmap может завершить весь процесс (SIGBUS).
+    # Для сетевого кэша используется блочное чтение из локального каталога.
+    if paths.network_filesystem(local):
+        return None
+    base = Path(paths.extended(local))
+    mark = _cached_mark(conn)
+    target = base / f"vectors-{mark}.npy"
+    try:
+        with target.open("rb") as handle:
+            shape, dtype, offset = _array_header(handle)
+            if len(shape) != 2 or shape[1] != len(probe) or dtype != np.float32:
+                return None
+            count, dim = shape
+            handle.seek(offset + count * dim * dtype.itemsize)
+            ids_shape, ids_dtype, ids_offset = _array_header(handle)
+            if (ids_shape != (count,) or ids_dtype != np.int64 or count <= 0
+                    or os.fstat(handle.fileno()).st_size != ids_offset + count * ids_dtype.itemsize):
+                return None
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                vectors = np.ndarray(shape, dtype=dtype, buffer=mapped, offset=offset)
+                try:
+                    ids = np.ndarray(ids_shape, dtype=ids_dtype, buffer=mapped, offset=ids_offset)
+                    try:
+                        if not np.all(ids[1:] > ids[:-1]):
+                            return None
+                        similarity = vectors @ probe
+                        order = np.lexsort((ids, -similarity))[:limit + (exclude is not None)]
+                        return [(float(similarity[index]), -int(ids[index])) for index in order
+                                if ids[index] != exclude][:limit]
+                    finally:
+                        del ids
+                finally:
+                    del vectors
+    except (OSError, ValueError, OverflowError, EOFError):
+        return None
 
 
 def read_database(conn) -> tuple[np.ndarray, np.ndarray]:
@@ -121,7 +222,18 @@ def read_database(conn) -> tuple[np.ndarray, np.ndarray]:
 
 
 def load(conn, cache: Path, *, rebuild: bool = False) -> Matrix:
-    """Матрица эмбеддингов: из кэша, если он совпадает по отпечатку, иначе из базы."""
+    """Матрица кластера. Публикацию вызывает CLI под `catalog.lock`."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        return _load_snapshot(conn, cache, rebuild=rebuild, publish=owned)
+    finally:
+        if owned:
+            conn.rollback()
+
+
+def _load_snapshot(conn, cache: Path, *, rebuild: bool, publish: bool) -> Matrix:
     mark = fingerprint(conn)
     base = Path(paths.extended(root(cache)))
     matrix_file = base / f"vectors-{mark}.npy"
@@ -151,7 +263,7 @@ def load(conn, cache: Path, *, rebuild: bool = False) -> Matrix:
             pass
 
     vectors, face_ids = read_database(conn)
-    if len(face_ids):
+    if len(face_ids) and publish:
         base.mkdir(parents=True, exist_ok=True)
         _write(matrix_file, vectors, face_ids)
         clear_stale(cache, keep=mark)
@@ -175,7 +287,9 @@ def clear_stale(cache: Path, *, keep: str | None = None) -> int:
         return 0
     removed = 0
     for item in items:
-        if item.suffix != ".npy":
+        interrupted = (item.name.startswith(".vectors-") and ".npy." in item.name
+                       and item.suffix == ".part")
+        if item.suffix != ".npy" and not interrupted:
             continue
         if keep is not None and item.name == f"vectors-{keep}.npy":
             continue

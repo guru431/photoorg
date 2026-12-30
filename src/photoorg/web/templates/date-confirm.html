@@ -36,12 +36,13 @@
 
 <form method="post" action="{{ prefix }}/event/date-shift">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ origin }}">
   <input type="hidden" name="dir" value="{{ rel_dir }}">
   <input type="hidden" name="offset" value="{{ offset }}">
   <input type="hidden" name="reason" value="{{ reason }}">
   <input type="hidden" name="confirm" value="1">
   <button type="submit">Сдвинуть</button>
-  <a href="{{ prefix }}/events">Отмена</a>
+  <a href="{{ origin or prefix ~ '/events' }}">Отмена</a>
 </form>
 <p class="muted">
   Коррекция обратима: она не трогает ни EXIF, ни исходную дату в индексе, и

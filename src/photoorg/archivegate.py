@@ -38,7 +38,7 @@ junction'ом — и все они честно уйдут по новой це�
 
 Полностью снять состязательность нельзя: `os.replace` и ExifTool принимают имя,
 а не дескриптор, и между закрытием файла и переименованием остаётся окно.
-Поэтому непосредственный родитель проверяется ещё раз прямо перед записью
+Поэтому все каталоги проверяются ещё раз прямо перед записью
 (`recheck_parent`), и окно сжимается до одного системного вызова.
 """
 
@@ -49,6 +49,7 @@ import ntpath
 import os
 import stat
 import threading
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import BinaryIO
 
@@ -84,6 +85,7 @@ class Identity:
 
 if os.name == "nt":
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -98,6 +100,9 @@ if os.name == "nt":
     ctypes.windll.kernel32.GetLongPathNameW.argtypes = [
         wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     ctypes.windll.kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    _final_name = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    _final_name.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    _final_name.restype = wintypes.DWORD
 
     def _long_name(path: str) -> str:
         """Длинная форма пути средствами Windows. Пустая строка — форму не узнать."""
@@ -108,6 +113,22 @@ if os.name == "nt":
 
     def _is_link(st: os.stat_result) -> bool:
         return bool(getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT)
+
+    def _open_verified(root: str, absolute: str, relative: str) -> BinaryIO:
+        handle = open(paths.extended(absolute), "rb")
+        try:
+            buffer = ctypes.create_unicode_buffer(32768)
+            size = _final_name(msvcrt.get_osfhandle(handle.fileno()), buffer, len(buffer), 0)
+            if not 0 < size < len(buffer):
+                raise UnsafePath(f"не удалось проверить конечный путь: {absolute}")
+            final = paths.path_key(buffer.value)
+            expected = paths.path_key(paths.resolve_drive(absolute))
+            if final != expected:
+                raise UnsafePath(f"{relative!r}: открытый файл находится по другому пути")
+            return handle
+        except BaseException:
+            handle.close()
+            raise
 
 else:
     #: Только ссылка: точка подключения на POSIX отдельным понятием и отдельной
@@ -126,6 +147,48 @@ else:
     def _is_link(st: os.stat_result) -> bool:
         return stat.S_ISLNK(st.st_mode)
 
+    def _mount_id(fd: int) -> str | None:
+        try:
+            with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+                for line in info:
+                    if line.startswith("mnt_id:"):
+                        return line.partition(":")[2].strip()
+        except OSError:
+            pass
+        return None
+
+    def _open_verified(root: str, absolute: str, relative: str) -> BinaryIO:
+        directory_flags = (getattr(os, "O_PATH", os.O_RDONLY)
+                           | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with ExitStack() as opened:
+                parent = os.open(root, directory_flags)
+                opened.callback(os.close, parent)
+                volume = os.fstat(parent).st_dev
+                mount_id = _mount_id(parent)
+                pieces = relative.split(DB_SEP)
+                for part in pieces[:-1]:
+                    parent = os.open(part, directory_flags, dir_fd=parent)
+                    opened.callback(os.close, parent)
+                    if (os.fstat(parent).st_dev != volume
+                            or (mount_id is not None and _mount_id(parent) != mount_id)):
+                        raise UnsafePath(f"{absolute} пересекает точку подключения")
+                fd = os.open(pieces[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             dir_fd=parent)
+                try:
+                    metadata = os.fstat(fd)
+                    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_dev != volume
+                            or (mount_id is not None and _mount_id(fd) != mount_id)):
+                        raise UnsafePath(f"{absolute} не является обычным файлом архива")
+                    return os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise UnsafePath(f"{absolute} не удалось открыть внутри архива: {exc}") from exc
+
 
 class Gate:
     """Проверенный доступ к файлам одного архивного корня.
@@ -133,8 +196,8 @@ class Gate:
     Объект живёт на время одной операции. Каталоги, проверенные по дороге,
     запоминаются: пакет из сотни кадров лежит в двух-трёх папках, а каждая
     проверка компонента — обращение к метаданным по SMB (замер 2026-08-03:
-    20–76 мс на операцию с метаданными). Непосредственный родитель перед
-    записью проверяется заново и мимо кэша.
+    20–76 мс на операцию с метаданными). Перед записью вся цепочка
+    проверяется заново и мимо кэша.
     """
 
     def __init__(self, root: str | os.PathLike[str]) -> None:
@@ -191,7 +254,7 @@ class Gate:
         return "\\".join(parts)
 
     def _no_reparse(self, absolute: str, *, must_exist: bool,
-                    allow_mount: bool = False) -> None:
+                    allow_mount: bool = False) -> bool:
         try:
             st = os.lstat(paths.extended(absolute))
         except FileNotFoundError:
@@ -202,7 +265,7 @@ class Gate:
                 raise
             # Несуществующего каталога подменить нельзя: возврат из корзины
             # создаёт его сам, и отсутствие здесь — не отказ.
-            return
+            return False
         except OSError as exc:
             raise UnsafePath(f"{absolute} недоступен: {exc}") from exc
         if _is_link(st):
@@ -217,13 +280,21 @@ class Gate:
             raise UnsafePath(
                 f"{absolute} — точка подключения. Сюда смонтировано чужое "
                 "дерево, и операция ушла бы за пределы архивного корня")
+        return True
 
-    def _check_dir(self, rel_dir: str) -> None:
+    def _check_dir(self, rel_dir: str) -> bool:
         absolute = os.path.join(self.root, to_fs(rel_dir)) if rel_dir else self.root
         # Сам корень обязан существовать: его отсутствие — не «папку удалили»,
         # а неверная конфигурация. И он же обычно и есть точка подключения —
         # `/mnt/fileserver` это смонтированная шара, ради которой всё и затевалось.
-        self._no_reparse(absolute, must_exist=not rel_dir, allow_mount=not rel_dir)
+        return self._no_reparse(absolute, must_exist=not rel_dir, allow_mount=not rel_dir)
+
+    @staticmethod
+    def _parents(relative: str):
+        yield ""
+        parts = relative.split(DB_SEP)
+        for end in range(1, len(parts)):
+            yield DB_SEP.join(parts[:end])
 
     def _chain(self, rel_path: str) -> str:
         """Проверяет форму, принадлежность корню и каждый каталог по дороге.
@@ -236,17 +307,12 @@ class Gate:
         if not paths.is_within(absolute, self.root):
             raise UnsafePath(f"{rel_path!r} ведёт за пределы {self.root}")
 
-        chain = [""]
-        rel_dir = ""
-        for part in relative.split("\\")[:-1]:
-            rel_dir = f"{rel_dir}\\{part}" if rel_dir else part
-            chain.append(rel_dir)
         with self._lock:
-            for step in chain:
+            for step in self._parents(relative):
                 if step in self._verified:
                     continue
-                self._check_dir(step)
-                self._verified.add(step)
+                if self._check_dir(step):
+                    self._verified.add(step)
         return absolute
 
     def _verify(self, rel_path: str, *, leaf_must_exist: bool) -> str:
@@ -266,6 +332,7 @@ class Gate:
         reparse point на каждом уровне — от корня до самого файла. Это путь для
         разрушительных операций: файлов там десятки, а цена ошибки — потеря.
         """
+        self.recheck_parent(rel_path)
         return self._verify(rel_path, leaf_must_exist=True)
 
     def read_path(self, rel_path: str) -> str:
@@ -290,17 +357,18 @@ class Gate:
         Отдельный метод, а не флаг у `path_of`: «файла нет» для переноса —
         отказ, а для возврата — норма, и путать эти два случая нельзя.
         """
+        self.recheck_parent(rel_path)
         return self._verify(rel_path, leaf_must_exist=False)
 
     def recheck_parent(self, rel_path: str) -> None:
-        """Повторная проверка непосредственного родителя — прямо перед записью.
+        """Проверка всех каталогов по пути — прямо перед записью.
 
         Мимо кэша намеренно: смысл этого вызова в том, что между проверкой и
         переименованием каталог могли подменить.
         """
         relative = self._shape(rel_path)
-        rel_dir = "\\".join(relative.split("\\")[:-1])
-        self._check_dir(rel_dir)
+        for rel_dir in self._parents(relative):
+            self._check_dir(rel_dir)
 
     # --- чтение --------------------------------------------------------------
 
@@ -311,13 +379,16 @@ class Gate:
         дескриптора. Вызывающий обязан закрыть файл.
         """
         absolute = self.path_of(rel_path)
-        handle = open(paths.extended(absolute), "rb")
+        handle = _open_verified(self.root, absolute, self._shape(rel_path))
         try:
-            st = os.stat(handle.fileno())
-        except OSError:
+            st = os.fstat(handle.fileno())
+            identity = Identity(volume=st.st_dev, file_id=st.st_ino)
+            if not stat.S_ISREG(st.st_mode) or identity != identity_of(absolute):
+                raise UnsafePath(f"{absolute} подменён при открытии")
+        except BaseException:
             handle.close()
             raise
-        return handle, Identity(volume=st.st_dev, file_id=st.st_ino), st
+        return handle, identity, st
 
     def digest(self, rel_path: str) -> tuple[str, int, Identity, os.stat_result]:
         """SHA-256, размер и удостоверение — всё из одного открытия файла.
@@ -344,5 +415,7 @@ class Gate:
 
 def identity_of(path: str | os.PathLike[str]) -> Identity:
     """Удостоверение файла по имени. Для сверки «тот ли файл открыли снова»."""
-    st = os.stat(paths.extended(path))
+    st = os.lstat(paths.extended(path))
+    if _is_link(st):
+        raise UnsafePath(f"{path} — {LINK_KIND}")
     return Identity(volume=st.st_dev, file_id=st.st_ino)

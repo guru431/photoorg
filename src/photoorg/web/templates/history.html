@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_grid.html" as ui %}
 {% block main %}
 <h2>История ручных решений</h2>
 <p><a href="{{ prefix }}/recovery">Восстановить разметку из пакета</a></p>
@@ -31,16 +32,6 @@
   {% endfor %}
 </table>
 
-{# Общее число решений не запрашивается: журнал растёт, а «страница вперёд»
-   нужна ровно тогда, когда текущая заполнена целиком. #}
-{% if offset > 0 or items|length == limit %}
-<p class="muted">
-  {%- if offset > 0 %}<a href="{{ prefix }}/history?offset={{
-    [0, offset - limit] | max }}">← назад</a>{% endif %}
-  {%- if offset > 0 and items|length == limit %} · {% endif %}
-  {%- if items|length == limit %}<a href="{{ prefix }}/history?offset={{
-    offset + limit }}">вперёд →</a>{% endif %}
-</p>
 {% endif %}
-{% endif %}
+{{ ui.cursor_pager(prefix ~ "/history", "", previous, following) }}
 {% endblock %}

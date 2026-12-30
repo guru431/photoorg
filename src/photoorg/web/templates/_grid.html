@@ -2,8 +2,8 @@
 
    Отметка лежит рядом со ссылкой, а не внутри неё: `<label>` вокруг `<a>`
    заставил бы одно нажатие означать одновременно «открыть» и «выбрать». #}
-{% macro cell(item, prefix, show_score=false) %}
-<a class="cell" href="{{ prefix }}/media/{{ item.id }}">
+{% macro cell(item, prefix, show_score=false, photo_context="") %}
+<a class="cell" href="{{ prefix }}/media/{{ item.id }}{% if photo_context %}?from={{ photo_context | urlencode }}{% endif %}">
   {%- if item.cache_key %}
   <img src="{{ prefix }}/thumb/{{ item.id }}" alt="" loading="lazy">
   {%- else %}
@@ -23,7 +23,7 @@
 {% endmacro %}
 
 {% macro grid(items, prefix, empty="Ничего не найдено", show_score=false,
-              select=none) %}
+              select=none, photo_context="") %}
 {% if not items %}
 <p class="muted">{{ empty }}</p>
 {% else %}
@@ -33,10 +33,10 @@
   <div class="pickable">
     <input type="checkbox" name="{{ select }}" value="{{ item.id }}"
            aria-label="выбрать кадр">
-    {{ cell(item, prefix, show_score) }}
+    {{ cell(item, prefix, show_score, photo_context) }}
   </div>
   {% else %}
-  {{ cell(item, prefix, show_score) }}
+  {{ cell(item, prefix, show_score, photo_context) }}
   {% endif %}
   {% endfor %}
 </div>
@@ -92,6 +92,17 @@
   {%- if offset + limit < total or truncated %}<a href="{{ base }}?{{ query }}{{
     joiner }}{{ parameter }}={{ offset + limit }}">вперёд →</a>{% endif %}
 </p>
+{% endif %}
+{% endmacro %}
+
+{% macro cursor_pager(base, query, previous, following) %}
+{% if previous or following %}
+{% set head = base ~ '?' ~ (query ~ '&' if query else '') %}
+<nav class="muted" aria-label="Страницы">
+  {% if previous %}<a rel="prev" href="{{ head ~ previous }}">← назад</a>{% endif %}
+  {% if previous and following %} · {% endif %}
+  {% if following %}<a rel="next" href="{{ head ~ following }}">вперёд →</a>{% endif %}
+</nav>
 {% endif %}
 {% endmacro %}
 

@@ -43,9 +43,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import archivegate, paths
+from ..config import ConfigError, check_output_target
 from ..db import utcnow
 from ..fileops import publish_text, publishing, rename_noreplace, sha256_of
 from ..review import ReviewError
+from .candidates import recorded_instant
 
 KIND_WRITE = "gps-write"
 KIND_ALTITUDE = "altitude-cleanup"
@@ -76,6 +78,7 @@ class JobItem:
     # смысл которого — «время получения координаты со спутника», получит
     # местное время с ошибкой хода часов.
     gps_utc: str | None = None
+    rel_path: str | None = None
 
 
 @dataclass
@@ -86,11 +89,13 @@ class Job:
     args_path: str
     manifest_path: str
     items: list = field(default_factory=list)
+    archive_root: str | None = None
 
     def as_dict(self) -> dict:
         return {
             "kind": self.kind, "created_at": self.created_at, "backup": self.backup,
             "args_path": self.args_path,
+            "archive_root": self.archive_root,
             "items": [item.__dict__ for item in self.items],
         }
 
@@ -141,7 +146,7 @@ def match_backups(items: list[JobItem], backup_root: str) -> list[JobItem]:
     root = Path(backup_root).resolve(strict=True)
     try:
         originals = {archivegate.identity_of(item.path) for item in items}
-    except OSError as exc:
+    except (OSError, archivegate.UnsafePath) as exc:
         raise ReviewError(f"Не удалось проверить оригиналы задания: {exc}") from exc
     without: list[JobItem] = []
     for item in items:
@@ -166,14 +171,14 @@ def _valid_backup(item: JobItem, candidate: str, root: Path,
         # Имя могло начать указывать на другой файл, пока читалась копия.
         return (digest, size) == (item.sha256, item.size) and (
             identity == archivegate.identity_of(resolved))
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError, archivegate.UnsafePath):
         return False
 
 
 CONFIRMED_QUERY = """
 SELECT c.media_id, f.rel_path, g.latitude, g.longitude, g.accuracy_m,
        ed.effective_at AS taken_at,
-       c.offset_seconds
+       c.offset_seconds, c.offset_method
 FROM geo_candidates c
 JOIN media_files f ON f.id = c.media_id
 JOIN geo_points g ON g.media_id = c.media_id
@@ -200,51 +205,49 @@ ORDER BY f.rel_path
 
 def collect(config, conn, *, kind: str = KIND_WRITE, progress=None) -> list[JobItem]:
     """Файлы задания вместе с их контрольными суммами на текущий момент."""
-    from ..scanner import Walker  # noqa: PLC0415
-
-    walker = Walker(config.archive.path)
+    gate = archivegate.Gate(config.archive.path)
     rows = list(conn.execute(ALTITUDE_QUERY if kind == KIND_ALTITUDE
                              else CONFIRMED_QUERY))
     items: list[JobItem] = []
     for position, row in enumerate(rows):
-        path = walker.plain(row["rel_path"])
         try:
-            digest, size = sha256_of(path)
-            mtime_ns = os.stat(paths.extended(path)).st_mtime_ns
-        except OSError as exc:
+            path = gate.path_of(row["rel_path"])
+            digest, size, _, metadata = gate.digest(row["rel_path"])
+        except (OSError, archivegate.UnsafePath) as exc:
             raise ReviewError(f"Файл задания недоступен: {row['rel_path']} — {exc}. "
                               "Задание не формируется частично.") from exc
         items.append(JobItem(
             media_id=row["media_id"], path=path, sha256=digest, size=size,
-            mtime_ns=mtime_ns,
+            mtime_ns=metadata.st_mtime_ns, rel_path=row["rel_path"],
             latitude=row["latitude"] if kind == KIND_WRITE else None,
             longitude=row["longitude"] if kind == KIND_WRITE else None,
             accuracy_m=row["accuracy_m"] if kind == KIND_WRITE else None,
             taken_at=row["taken_at"] if kind == KIND_WRITE else None,
-            gps_utc=(_to_utc(row["taken_at"], row["offset_seconds"])
+            gps_utc=(_to_utc(row["taken_at"], row["offset_seconds"], row["offset_method"])
                      if kind == KIND_WRITE else None)))
         if progress:
             progress(position + 1, len(rows))
     return items
 
 
-def _to_utc(taken_at: str | None, offset_seconds: int | None) -> str | None:
+def _to_utc(taken_at: str | None, offset_seconds: int | None,
+            offset_method: str | None = None) -> str | None:
     """Время съёмки минус поправка часов камеры — настоящее UTC.
 
     Поправка — это ровно та величина, на которую часы камеры расходились с UTC
     (в ней слиты часовой пояс и ход часов). Если её нет, времени GPS у нас тоже
     нет: писать местное время в тег, означающий UTC, нельзя.
     """
-    if not taken_at or offset_seconds is None:
-        return None
-    try:
-        moment = datetime.fromisoformat(taken_at.rstrip("Z"))
-    except ValueError:
+    moment = recorded_instant(taken_at)
+    if moment is None:
         return None
     if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
-    return (moment - timedelta(seconds=int(offset_seconds))).isoformat(
-        timespec="seconds")
+        resolved = moment.astimezone(timezone.utc).replace(tzinfo=None)
+    elif offset_seconds is not None and offset_method not in (None, "none"):
+        resolved = moment - timedelta(seconds=int(offset_seconds))
+    else:
+        return None
+    return resolved.isoformat(timespec="seconds")
 
 
 def _gps_stamp(gps_utc: str | None) -> tuple[str, str] | None:
@@ -339,10 +342,12 @@ def export(config, conn, *, backup: str | None, kind: str = KIND_WRITE,
             "Копия проверяется по размеру и SHA-256 для каждого файла отдельно: "
             "непустой каталог сам по себе откатить ошибочную запись не позволяет.")
 
-    return _publish_job(Path(config.storage.exports), kind, resolved_backup, items)
+    return _publish_job(Path(config.storage.exports), kind, resolved_backup, items,
+                        archive_root=paths.normalize(config.archive.path))
 
 
-def _publish_job(exports: Path, kind: str, backup: str, items: list[JobItem]) -> Job:
+def _publish_job(exports: Path, kind: str, backup: str, items: list[JobItem], *,
+                 archive_root: str | None = None) -> Job:
     """Публикует готовое задание, сохраняя выпуски с той же меткой времени."""
     arguments = render_args(items, kind=kind)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -355,10 +360,11 @@ def _publish_job(exports: Path, kind: str, backup: str, items: list[JobItem]) ->
         if args_path.exists() or manifest_path.exists():
             continue
         job = Job(kind=kind, created_at=utcnow(), backup=backup,
-                  args_path=str(args_path), manifest_path=str(manifest_path), items=items)
+                  args_path=str(args_path), manifest_path=str(manifest_path), items=items,
+                  archive_root=archive_root)
         manifest = json.dumps(job.as_dict(), ensure_ascii=False, indent=1)
         try:
-            with publishing(args_path, encoding="utf-8", newline="\n",
+            with publishing(args_path, encoding="utf-8", newline="\n", durable=True,
                             publish=lambda temporary: rename_noreplace(temporary, args_path)) as handle:
                 handle.write(arguments)
         except FileExistsError:
@@ -366,7 +372,7 @@ def _publish_job(exports: Path, kind: str, backup: str, items: list[JobItem]) ->
         # Манифест служит признаком готовности: к моменту его появления ExifTool
         # уже может прочитать файл аргументов целиком.
         try:
-            with publishing(manifest_path, encoding="utf-8", newline="\n",
+            with publishing(manifest_path, encoding="utf-8", newline="\n", durable=True,
                             publish=lambda temporary: rename_noreplace(temporary, manifest_path)) as handle:
                 handle.write(manifest)
         except BaseException as exc:
@@ -381,7 +387,7 @@ def load_manifest(path: str | os.PathLike[str]) -> Job:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     job = Job(kind=data["kind"], created_at=data["created_at"],
               backup=data.get("backup", ""), args_path=data.get("args_path", ""),
-              manifest_path=str(path))
+              manifest_path=str(path), archive_root=data.get("archive_root"))
     job.items = [JobItem(**item) for item in data["items"]]
     return job
 
@@ -405,7 +411,7 @@ def write_survivors(job: Job, survivors: list[JobItem]) -> Path:
         "checked_at": utcnow(),
         "manifest": job.manifest_path,
         "media_ids": [item.media_id for item in survivors],
-    }, ensure_ascii=False, indent=1))
+    }, ensure_ascii=False, indent=1), durable=True)
 
 
 def written_items(job: Job) -> list[JobItem]:
@@ -460,32 +466,61 @@ class VerifyResult:
                     or self.invalid_backup)
 
 
-def verify_before(job: Job) -> VerifyResult:
+def _archive_gate(config, job: Job) -> archivegate.Gate:
+    gate = archivegate.Gate(config.archive.path)
+    if job.archive_root is not None and not paths.same_path(job.archive_root, gate.root):
+        raise ReviewError("Манифест составлен для другого архива")
+    return gate
+
+
+def _relative_item(gate: archivegate.Gate, item: JobItem) -> str:
+    if not os.path.isabs(item.path) or not paths.is_within(item.path, gate.root):
+        raise archivegate.UnsafePath("файл манифеста вне архива")
+    relative = item.rel_path
+    if relative is None:
+        relative = os.path.relpath(item.path, gate.root).replace(os.sep, archivegate.DB_SEP)
+    checked = gate.path_of(relative)
+    if not paths.same_path(item.path, checked):
+        raise archivegate.UnsafePath("относительный и полный пути манифеста ведут к разным файлам")
+    return relative
+
+
+def verify_before(config, job: Job) -> VerifyResult:
     """Проверка перед запуском ExifTool: файл тот же, что при формировании.
 
     Синхронизация архива не останавливается, поэтому между формированием задания
     и записью файл мог быть заменён репликой. Такие файлы исключаются из задания:
     записать координату в другой файл хуже, чем не записать её вовсе.
     """
+    gate = _archive_gate(config, job)
+    try:
+        if job.args_path:
+            check_output_target(config, "задание ExifTool", job.args_path,
+                                marker=("-charset\nfilename=UTF8", "\n"))
+        check_output_target(config, "список файлов", survivors_path(job.manifest_path),
+                            marker='{\n "checked_at"')
+    except ConfigError as exc:
+        raise ReviewError(str(exc)) from exc
+
     result = VerifyResult(kind=job.kind)
     originals: set[archivegate.Identity] = set()
-    for item in job.items:
-        try:
-            originals.add(archivegate.identity_of(item.path))
-        except OSError:
-            continue
     backup_root = Path(job.backup).resolve() if job.backup else None
-    survivors: list[JobItem] = []
+    unchanged: list[JobItem] = []
     for item in job.items:
         result.checked += 1
         try:
-            digest, size = sha256_of(item.path)
-        except OSError:
+            relative = _relative_item(gate, item)
+            digest, size, identity, _ = gate.digest(relative)
+        except (OSError, archivegate.UnsafePath):
             result.missing.append(item.path)
             continue
+        originals.add(identity)
         if digest != item.sha256 or size != item.size:
             result.changed_before_write.append(item.path)
             continue
+        unchanged.append(item)
+    survivors: list[JobItem] = []
+    for item in unchanged:
         if (backup_root is None or not item.backup_path
                 or not _valid_backup(item, item.backup_path, backup_root, originals)):
             result.invalid_backup.append(item.path)
@@ -495,7 +530,7 @@ def verify_before(job: Job) -> VerifyResult:
 
     result.excluded = len(job.items) - len(survivors)
     if job.args_path:
-        publish_text(job.args_path, render_args(survivors, kind=job.kind))
+        publish_text(job.args_path, render_args(survivors, kind=job.kind), durable=True)
     write_survivors(job, survivors)
     # При обрыве между публикациями следующая проверка обнаружит расхождение,
     # а повторная проверка до запуска соберёт оба файла из исходного манифеста.
@@ -531,8 +566,17 @@ def verify_after(config, job: Job) -> VerifyResult:
     from ..scanner.runner import ExifToolPool  # noqa: PLC0415
     from ..metadata.normalize import parse_coordinate  # noqa: PLC0415
 
-    result = VerifyResult(kind=job.kind)
-    items = written_items(job)
+    gate = _archive_gate(config, job)
+    selected = written_items(job)
+    result = VerifyResult(kind=job.kind, checked=len(selected))
+    items = []
+    for item in selected:
+        try:
+            _relative_item(gate, item)
+        except (OSError, archivegate.UnsafePath):
+            result.missing.append(item.path)
+        else:
+            items.append(item)
     by_path = {paths.path_key(item.path): item for item in items}
     tags = ("GPSLatitude", "GPSLongitude", "GPSLatitudeRef", "GPSLongitudeRef",
             "GPSAltitude", "GPSMapDatum", "GPSDateStamp", "GPSTimeStamp")
@@ -550,7 +594,6 @@ def verify_after(config, job: Job) -> VerifyResult:
                 item = by_path.get(key)
                 if item is None:
                     continue
-                result.checked += 1
                 if key in failed_keys:
                     result.missing.append(item.path)
                     continue

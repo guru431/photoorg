@@ -609,7 +609,7 @@ def test_verify_before_excludes_files_changed_after_the_job(matched, project_dir
     victim.write_bytes(victim.read_bytes() + b"\x00")
 
     job = writejob.load_manifest(manifest)
-    result = writejob.verify_before(job)
+    result = writejob.verify_before(matched, job)
     assert len(result.changed_before_write) == 1
     assert result.excluded == 1
     remaining = Path(job.args_path).read_text(encoding="utf-8")
@@ -683,7 +683,7 @@ def test_survivors_are_recorded_apart_from_the_manifest(matched, project_dir,
     victim.write_bytes(victim.read_bytes() + b"\x00")
 
     job = writejob.load_manifest(manifest)
-    writejob.verify_before(job)
+    writejob.verify_before(matched, job)
 
     # Исходный манифест не переписан: он — свидетельство исходного состояния.
     assert len(writejob.load_manifest(manifest).items) == len(job.items)

@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from photoorg import review, stories
+from photoorg import db, review, stories
 
 
 def test_story_time_gap_crosses_a_leap_day():
@@ -19,6 +19,41 @@ def test_story_time_gap_crosses_a_leap_day():
     after = stories._seconds("2024-03-01T12:00:00")
     assert after - before == 2 * 24 * 60 * 60
     assert stories._seconds("2023-02-29T12:00:00") is None
+
+
+def test_missing_hash_is_neutral_and_flat_frame_has_no_novelty():
+    frames = [
+        stories.Frame(1, "sharp.jpg", None, None, 2.0, "0000000000000000", None, 1),
+        stories.Frame(2, "good.jpg", None, None, 1.9, "00000000000000ff", None, 1),
+        stories.Frame(3, "flat.jpg", None, None, -5.0, None, None, 1, flat=True),
+        stories.Frame(4, "unmeasured.jpg", None, None, None, None, None, 1),
+    ]
+    assert [row.media_id for row in stories.compose(frames[:3], limit=2)] == [1, 2]
+    assert "новая сцена" not in stories.compose(frames[3:], limit=1)[0].reason
+
+
+def test_story_people_names_are_resolved_at_read_time_and_removed_by_cascade(tmp_path):
+    conn = db.connect(tmp_path / "catalog.sqlite3")
+    try:
+        db.apply_migrations(conn)
+        conn.execute("INSERT INTO archive_roots (id, unc_path, created_at) "
+                     "VALUES (1, 'archive', 'fixed')")
+        conn.execute("INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+                     "state, first_seen_at) VALUES (1, 1, 'a', 'a', 'indexed', 'fixed')")
+        conn.execute("INSERT INTO people (id, name, alias, created_at, updated_at) "
+                     "VALUES (1, 'Имя; Фамилия', 'alias', 'fixed', 'fixed')")
+        story = stories.Story(stories.SCOPE_DAY, "2024-01-01", "День", 1, [
+            stories.Pick(1, "первое появление; новая сцена", first_people=(1,))])
+
+        manifest_id = stories.save(conn, story)
+        assert conn.execute("SELECT reason FROM story_items").fetchone()[0] == story.picks[0].reason
+        assert "Имя; Фамилия" in stories.items(conn, manifest_id)[0]["reason"]
+
+        conn.execute("DELETE FROM people WHERE id=1")
+        assert stories.items(conn, manifest_id)[0]["reason"] == story.picks[0].reason
+        assert conn.execute("SELECT COUNT(*) FROM story_item_people").fetchone()[0] == 0
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("spelling", [

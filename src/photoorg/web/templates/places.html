@@ -1,4 +1,6 @@
 {% extends "base.html" %}
+{% import "_geo_picker.html" as picker %}
+{% block head %}{{ picker.head(root) }}{% endblock %}
 {% block main %}
 <h2>Места</h2>
 <p class="muted">
@@ -10,9 +12,7 @@
 <form method="post" action="{{ prefix }}/place/add">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="text" name="name" placeholder="Дом, Дача, Работа" required>
-  <input type="text" name="lat" placeholder="широта" required style="min-width:120px">
-  <input type="text" name="lon" placeholder="долгота" required style="min-width:120px">
-  <input type="text" name="radius" placeholder="радиус, м" style="min-width:110px">
+  {{ picker.fields(prefix, root, csrf, picker_tiles, 300) }}
   <button>Добавить ручное место</button>
 </form>
 
@@ -49,7 +49,7 @@
 {% for row in years %}
 <div class="row">
   <span class="name"><a href="{{ prefix }}/gallery?gps=without&amp;year={{
-    (row.year or '') | urlencode }}">{{ row.year or "без даты" }}</a></span>
+    (row.year or 'undated') | urlencode }}">{{ row.year or "без даты" }}</a></span>
   <span class="count">{{ row.files }}</span>
   <span class="bar" style="width:{{ [1, (row.files / top * 100) | round | int] | max
     if top and row.files else 0 }}%"></span>
@@ -64,3 +64,4 @@
 <p class="muted">Все фотографии с координатами.</p>
 {% endif %}
 {% endblock %}
+{% block scripts %}{{ picker.scripts(root) }}{% endblock %}

@@ -15,6 +15,7 @@ import posixpath
 import re
 import tomllib
 from dataclasses import dataclass, field
+from difflib import get_close_matches
 from pathlib import Path
 
 from . import passwords, paths
@@ -79,6 +80,7 @@ class StorageConfig:
 class BackupConfig:
     path: Path
     keep: int = 5
+    encrypt_recipient: str | None = None
 
 
 def _default_cpu_workers() -> int:
@@ -211,6 +213,7 @@ class Config:
     faces: dict = field(default_factory=dict)
     geo: dict = field(default_factory=dict)
     privacy: dict = field(default_factory=dict)
+    age_path: Path | None = None
 
     @property
     def title(self) -> str:
@@ -237,6 +240,49 @@ def _resolve(project_root: Path, value: str) -> Path:
     if not path.is_absolute():
         path = project_root / path
     return Path(paths.normalize(path))
+
+
+def _keys(names: str) -> dict:
+    return dict.fromkeys(names.split())
+
+
+_TRACK_INPUT = _keys("enabled owners import_offset_seconds import_offset_until")
+_TRACK_DB = {**_TRACK_INPUT, **_keys("dsn_env devices valid_from")}
+CONFIG_KEYS = {
+    "archive": _keys("path id title exclude_dirs exclude_globs"),
+    "storage": _keys("root database cache models geodata exports reports logs previews"),
+    "backup": _keys("path keep encrypt_recipient"),
+    "processing": _keys("offline io_workers cpu_workers"),
+    "tools": _keys("exiftool_path age_path"),
+    "trash": _keys("path keep_days batch_max"),
+    "map": _keys("tiles cache url pack"),
+    "web": _keys("host port allow_non_loopback token password_hash socket root_path allowed_hosts"),
+    "faces": _keys("keep_crops model auto_confirm"),
+    "privacy": _keys("replicas"),
+    "geo": {
+        **_keys("provider allow_inference"),
+        "matching": _keys("max_gap_seconds interpolate_below max_uncertainty_m static_radius_m"),
+        "sources": {
+            "order": None,
+            "gpx": {**_TRACK_INPUT, "paths": None},
+            "opengts": _TRACK_DB,
+            "phonetrack": {**_TRACK_DB, "session": None},
+            "photo-exif": {**_TRACK_INPUT, **_keys("paths extensions assume_utc_offset_seconds")},
+        },
+    },
+}
+
+
+def check_keys(data, schema: dict, where: str) -> None:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{where} должен быть таблицей TOML.")
+    for key, value in data.items():
+        if key not in schema:
+            matches = get_close_matches(key, schema, n=1)
+            hint = f" Возможно, имелось в виду {matches[0]!r}." if matches else ""
+            raise ConfigError(f"{where}: неизвестный ключ {key!r}.{hint}")
+        if schema[key] is not None:
+            check_keys(value, schema[key], f"{where}.{key}")
 
 
 def _string_array(value: object, field: str) -> tuple[str, ...]:
@@ -266,7 +312,13 @@ def load(config_path: str | os.PathLike[str] | None = None,
         if not resolved_path.is_file():
             raise ConfigError(f"Файл конфигурации не найден: {resolved_path}")
         with open(resolved_path, "rb") as handle:
-            data = tomllib.load(handle)
+            try:
+                data = tomllib.load(handle)
+            except tomllib.TOMLDecodeError as exc:
+                raise ConfigError(f"{resolved_path.name}: {exc}") from exc
+        check_keys(data, CONFIG_KEYS, resolved_path.name)
+    if data.get("geo", {}).get("provider", "offline") != "offline":
+        raise ConfigError("[geo].provider поддерживает только значение 'offline'.")
 
     archive_raw = data.get("archive", {})
     archive_path = archive_raw.get("path")
@@ -310,6 +362,7 @@ def load(config_path: str | os.PathLike[str] | None = None,
     backup = BackupConfig(
         path=_resolve(root, backup_raw.get("path", f"{storage_root}/backup")),
         keep=int(backup_raw.get("keep", 5)),
+        encrypt_recipient=backup_raw.get("encrypt_recipient"),
     )
 
     processing_raw = data.get("processing", {})
@@ -323,6 +376,9 @@ def load(config_path: str | os.PathLike[str] | None = None,
     exiftool_path = _resolve(
         root, tools_raw.get("exiftool_path", f"{storage_root}/tools/exiftool/exiftool.exe")
     )
+    age_raw = tools_raw.get("age_path")
+    if age_raw is not None and (not isinstance(age_raw, str) or not age_raw.strip()):
+        raise ConfigError("[tools].age_path должен быть непустым путём к age.")
 
     trash_raw = data.get("trash", {})
     trash_path = trash_raw.get("path") or None
@@ -405,6 +461,7 @@ def load(config_path: str | os.PathLike[str] | None = None,
         backup=backup,
         processing=processing,
         exiftool_path=exiftool_path,
+        age_path=_resolve(root, age_raw) if age_raw is not None else None,
         archive_id=str(archive_id or archive_raw.get("id") or "main"),
         archive_title=str(archive_title or archive_raw.get("title") or ""),
         trash=trash,
@@ -560,7 +617,8 @@ def check_cleanup_target(name: str, path, protected_roots) -> None:
         raise ConfigError(f"Нельзя проверить путь очистки {path}: {exc}") from exc
 
 
-def check_output_target(config: Config, name: str, path, *, marker: str) -> None:
+def check_output_target(config: Config, name: str, path, *,
+                        marker: str | tuple[str, ...]) -> None:
     """Путь выпуска, названный человеком: тот же реестр плюс проверка чужого файла.
 
     `--output`, `--file`, `--container` — единственные пути записи, которых нет в
@@ -577,24 +635,29 @@ def check_output_target(config: Config, name: str, path, *, marker: str) -> None
     расширение: имя как раз и бывает опечаткой.
     """
     check_writable_target(config, name, path)
+    resolved = resolved_path(path)
+    if paths.is_within(resolved, resolved_path(config.archive.path)):
+        raise ConfigError(f"{name} = {path} через ссылку указывает в архив.")
+    check_writable_target(config, name, resolved)
     target = Path(paths.normalize(path))
     real = paths.extended(str(target))
     if not os.path.lexists(real):
         return
-    if not os.path.isfile(real):
+    if os.path.islink(real) or not os.path.isfile(real):
         raise ConfigError(
             f"{name} = {target} — не обычный файл (каталог, ссылка или "
             "устройство). Выпуск пишется поверх цели целиком: укажите путь файла.")
+    markers = (marker,) if isinstance(marker, str) else marker
     try:
         with open(real, "rb") as handle:
-            head = handle.read(len(marker.encode("utf-8")) + 8)
+            head = handle.read(max(len(item.encode("utf-8")) for item in markers) + 8)
     except OSError as exc:
         raise ConfigError(
             f"{name} = {target} уже существует, но не читается ({exc}). Пока "
             "неизвестно, что это за файл, замена его недопустима.") from exc
     # BOM срезается: CSV-выгрузки пишутся в `utf-8-sig` ради Excel, и без этого
     # собственный прежний файл не узнавался бы по первому же байту.
-    if not head.decode("utf-8", "replace").lstrip("﻿").startswith(marker):
+    if not head.decode("utf-8", "replace").lstrip("﻿").startswith(markers):
         raise ConfigError(
             f"{name} = {target} уже существует и не является прежним выпуском "
             "photoorg этого формата. Замена стёрла бы этот файл целиком — "
@@ -614,6 +677,11 @@ def validate(config: Config) -> None:
 
     if config.backup.keep < 1:
         raise ConfigError("[backup].keep должен быть не меньше 1")
+    if config.backup.encrypt_recipient is not None:
+        from .ageio import accepts_recipient  # noqa: PLC0415
+
+        if not accepts_recipient(config.backup.encrypt_recipient):
+            raise ConfigError("[backup].encrypt_recipient должен быть публичным ключом age1…")
     if config.processing.io_workers < 1 or config.processing.cpu_workers < 1:
         raise ConfigError("[processing].io_workers и cpu_workers должны быть >= 1")
 

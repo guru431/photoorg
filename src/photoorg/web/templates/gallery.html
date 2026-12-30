@@ -7,9 +7,11 @@
 {% extends "base.html" %}
 {% import "_grid.html" as ui %}
 {% import "_actions.html" as act %}
+{% import "_geo_picker.html" as picker %}
+{% block head %}{{ picker.head(root) }}{% endblock %}
 {% block main %}
-<h2>Галерея — найдено
-  {{- " более " ~ count.total if count.truncated else " " ~ count.total }}</h2>
+<h2>Галерея{% if count %} — найдено
+  {{- " более " ~ count.total if count.truncated else " " ~ count.total }}{% endif %}</h2>
 
 <form method="get" action="{{ prefix }}/gallery">
   {% if tag_key %}<input type="hidden" name="tag_key" value="{{ tag_key }}">
@@ -23,6 +25,15 @@
     {%- endfor %}
   </select>
   {%- endfor %}
+  {% if people %}
+  <label>Вместе в кадре
+    <select name="person" multiple size="4">
+      {% for person in people %}
+      <option value="{{ person.id }}"{% if person.id in selected_people %} selected{% endif %}>{{ person.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  {% endif %}
   <button>Показать</button>
 </form>
 
@@ -33,9 +44,8 @@
 </p>
 {% endif %}
 
-{% if filters.person_id %}
-<p class="muted">Показаны только <b>подтверждённые</b> лица этого человека:
-  предположения в фильтр не попадают.</p>
+{% if filters.person_id or filters.person_ids %}
+<p class="muted">На каждом кадре подтверждены все выбранные люди.</p>
 {% endif %}
 
 {% if filters.bbox %}
@@ -52,27 +62,23 @@
 
 <form method="post" action="{{ prefix }}/geo/place-media">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ current_url }}">
   {{ ui.grid(items, prefix, empty="Под эти условия ничего не подходит",
              show_score=(filters.sort == "blur"),
              select=("media" if items else none)) }}
   {% if items %}
   <fieldset><legend>Координата выбранным кадрам</legend>
-    <input type="text" name="lat" placeholder="широта" required>
-    <input type="text" name="lon" placeholder="долгота" required>
-    <input type="text" name="radius" placeholder="радиус, м (500)">
+    {{ picker.fields(prefix, root, csrf, picker_tiles, 500) }}
     <label><input type="checkbox" name="only_without" value="1" checked>
       только без координат</label>
     <button>Поставить координату</button>
-    <p class="muted">Координата ставится с источником <code>manual</code>, а
-      радиус — это заявленная точность: человек указывает, где была съёмка, а не
-      где стоял фотограф. Готовую пару чисел даёт карта — нажатие по ней
-      показывает координату точки.</p>
+    <p class="muted">Радиус обозначает точность ручной привязки.</p>
   </fieldset>
   {{ act.exif_submit(prefix) }}
   {{ act.trash_submit(prefix, "blur" if filters.sort == "blur" else "manual") }}
   {% endif %}
 </form>
 
-{{ ui.pager(prefix ~ "/gallery", query, offset, limit, count.total,
-            count.truncated) }}
+{{ ui.cursor_pager(prefix ~ "/gallery", query, previous, following) }}
 {% endblock %}
+{% block scripts %}{{ picker.scripts(root) }}{% endblock %}

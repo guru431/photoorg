@@ -38,23 +38,25 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from . import curated
 from .db import utcnow
-from .dedup.phash import hamming
 from .review import ReviewError, audit, folder_key
 
 #: Версия правила отбора. Пишется в манифест: подборка, собранная другим
 #: правилом, — это другая подборка, и молча считать её той же нельзя.
-ALGORITHM = "story-greedy-v1"
+ALGORITHM = "story-greedy-v2"
 
 SCOPE_EVENT = "event"
 SCOPE_DAY = "day"
 SCOPE_PLACE = "place"
-SCOPES = (SCOPE_EVENT, SCOPE_DAY, SCOPE_PLACE)
+SCOPE_CURATED = "curated"
+SCOPES = (SCOPE_EVENT, SCOPE_DAY, SCOPE_PLACE, SCOPE_CURATED)
 
 SCOPE_TITLES = {
     SCOPE_EVENT: "папка события",
     SCOPE_DAY: "день",
     SCOPE_PLACE: "место",
+    SCOPE_CURATED: "курируемое событие",
 }
 
 DEFAULT_LIMIT = 24
@@ -94,6 +96,7 @@ class Frame:
     series_size: int
     people: tuple[int, ...] = ()
     circle: tuple[int, ...] = ()
+    flat: bool = False
 
 
 @dataclass
@@ -101,6 +104,7 @@ class Pick:
     media_id: int
     reason: str
     source: str = "auto"
+    first_people: tuple[int, ...] = ()
 
 
 @dataclass
@@ -123,10 +127,10 @@ class Story:
 # --- кандидаты ---------------------------------------------------------------
 
 _CANDIDATES = """
-SELECT f.id, f.rel_path, f.phash, md.cache_key,
+SELECT f.id, f.rel_path, f.phash, f.phash_algo, md.cache_key,
        ed.effective_at AS taken_at,
        COALESCE(qf.score, q.score) AS score,
-       sm.series_id,
+       sm.series_id, sm.rank AS series_rank,
        COALESCE(s.member_count, 1) AS series_size,
        COALESCE(s.best_media_id, f.id) AS series_best
 FROM media_files f
@@ -159,6 +163,7 @@ _SCOPE_CONDITIONS = {
     SCOPE_EVENT: "substr(f.rel_path_key, 1, ?) = ?",
     SCOPE_DAY: "substr(ed.effective_at, 1, 10) = ?",
     SCOPE_PLACE: "f.id IN (SELECT media_id FROM place_memberships WHERE place_id = ?)",
+    SCOPE_CURATED: curated.MEDIA_CONDITION,
 }
 
 
@@ -182,6 +187,10 @@ def _scope_params(scope_type: str, scope_value: str) -> list:
         except ValueError as exc:
             raise ReviewError(f"место задаётся номером, а не названием: "
                               f"{scope_value!r}") from exc
+    if scope_type == SCOPE_CURATED:
+        if not (scope_value.isascii() and scope_value.isdecimal() and len(scope_value) <= 18):
+            raise ReviewError("курируемое событие задаётся номером")
+        return [int(scope_value)]
     return [scope_value]
 
 
@@ -211,6 +220,18 @@ def _frames(conn, condition: str, params: list, *, best_only: bool) -> list[Fram
     if not rows:
         return []
 
+    if best_only:
+        best: dict[int, tuple] = {}
+        for row in rows:
+            series_id = row["series_id"]
+            if series_id is None:
+                continue
+            key = (row["id"] != row["series_best"], row["series_rank"], row["id"])
+            if series_id not in best or key < best[series_id]:
+                best[series_id] = key
+        rows = [row for row in rows if row["series_id"] is None
+                or best[row["series_id"]][-1] == row["id"]]
+
     people: dict[int, list[int]] = {}
     circle: dict[int, list[int]] = {}
     for item in conn.execute(_CANDIDATE_PEOPLE.format(condition=condition), params):
@@ -224,13 +245,9 @@ def _frames(conn, condition: str, params: list, *, best_only: bool) -> list[Fram
                   series_id=row["series_id"],
                   series_size=int(row["series_size"] or 1),
                   people=tuple(dict.fromkeys(people.get(row["id"], ()))),
-                  circle=tuple(dict.fromkeys(circle.get(row["id"], ()))))
-            for row in rows
-            # Из серии в отбор идёт только её лучший кадр: остальные — те же
-            # секунды той же сцены, и подборка из них была бы подборкой одного
-            # мгновения. Какой кадр лучший, решено этапом 4a и человеком.
-            if not best_only or row["series_id"] is None
-            or row["id"] == row["series_best"]]
+                  circle=tuple(dict.fromkeys(circle.get(row["id"], ()))),
+                  flat=row["phash"] is None and row["phash_algo"] is not None)
+            for row in rows]
 
 
 # --- отбор -------------------------------------------------------------------
@@ -263,45 +280,45 @@ def _quality_ranks(frames: list[Frame]) -> dict[int, float]:
     return ranks
 
 
-def _novelty(frame: Frame, chosen: list[Frame]) -> tuple[float, int]:
-    """Что нового даёт кадр: непохожесть на ближайший выбранный и теснота.
+@dataclass
+class _Candidate:
+    frame: Frame
+    hash_value: int | None
+    moment: float | None
+    min_distance: int = DISTINCT_SATURATION
+    crowd: int = 0
+    min_gap: float = float("inf")
 
-    Одного ближайшего соседа мало. Когда каждая сцена события уже представлена,
-    непохожесть у всех оставшихся кадров одинаково нулевая, и места добирает
-    резкость — то есть вторые и третьи снимки той сцены, где кадры вышли резче.
-    Поэтому считается ещё и **сколько** уже выбранных похожи на этот кадр:
-    добавить второй почти-дубль одной сцены хуже, чем первый почти-дубль другой.
-    """
-    if not chosen or frame.phash is None:
-        return 1.0, 0
-    distances = [hamming(frame.phash, other.phash) for other in chosen
-                 if other.phash is not None]
-    if not distances:
-        return 1.0, 0
-    crowd = sum(1 for value in distances if value <= DISTINCT_SATURATION // 2)
-    return min(1.0, min(distances) / DISTINCT_SATURATION), crowd
+    @classmethod
+    def of(cls, frame: Frame) -> _Candidate:
+        return cls(frame, int(frame.phash, 16) if frame.phash is not None else None,
+                   _seconds(frame.taken_at))
+
+    def observe(self, selected: _Candidate) -> None:
+        if self.hash_value is not None and selected.hash_value is not None:
+            distance = (self.hash_value ^ selected.hash_value).bit_count()
+            self.min_distance = min(self.min_distance, distance)
+            self.crowd += distance <= DISTINCT_SATURATION // 2
+        if self.moment is not None and selected.moment is not None:
+            self.min_gap = min(self.min_gap, abs(self.moment - selected.moment))
+
+    @property
+    def distinct(self) -> float:
+        if self.hash_value is not None:
+            return self.min_distance / DISTINCT_SATURATION
+        return 0.0 if self.frame.flat else 0.5
+
+    def gap(self, span: float) -> float:
+        if self.moment is None or span <= 0:
+            return 0.5
+        return min(1.0, self.min_gap / (span / 4))
 
 
-def _time_gap(frame: Frame, chosen: list[Frame], span: float) -> float:
-    """Насколько кадр стоит в стороне по времени от уже выбранного."""
-    moment = _seconds(frame.taken_at)
-    if moment is None or span <= 0:
-        return 0.5
-    others = [_seconds(other.taken_at) for other in chosen]
-    others = [value for value in others if value is not None]
-    if not others:
-        return 1.0
-    return min(1.0, min(abs(moment - value) for value in others) / (span / 4))
-
-
-def _reason(frame: Frame, distinct: float, gap: float, fresh: list[int],
-            names: dict[int, str]) -> str:
-    """Почему кадр выбран. Без этого подборка — «система решила», и заменить в
-    ней что-то осмысленно нельзя: непонятно, что именно ты отменяешь."""
+def _reason(frame: Frame, distinct: float, gap: float, fresh: list[int]) -> str:
+    """Объяснение отбора без имён. Имена появляются при чтении манифеста."""
     parts = []
     if fresh:
-        who = ", ".join(names.get(person, f"#{person}") for person in fresh)
-        parts.append(f"первое появление: {who}")
+        parts.append("первое появление")
     if frame.series_size > 1:
         parts.append(f"лучший кадр серии из {frame.series_size}")
     if distinct >= 0.9:
@@ -314,7 +331,6 @@ def _reason(frame: Frame, distinct: float, gap: float, fresh: list[int],
 
 
 def compose(frames: list[Frame], *, limit: int = DEFAULT_LIMIT,
-            names: dict[int, str] | None = None,
             pinned: list[Frame] | None = None) -> list[Pick]:
     """Жадный отбор: на каждом шаге берётся кадр, дающий подборке больше всего.
 
@@ -328,45 +344,52 @@ def compose(frames: list[Frame], *, limit: int = DEFAULT_LIMIT,
     (FINDINGS, 2026-09-26). В ранги резкости и размах времени они не входят —
     автоматическая часть считается по области, как и раньше.
     """
-    names = names or {}
     ranks = _quality_ranks(frames)
-    moments = [value for value in (_seconds(frame.taken_at) for frame in frames)
-               if value is not None]
+    available = [_Candidate.of(frame) for frame in frames]
+    moments = [candidate.moment for candidate in available if candidate.moment is not None]
     span = (max(moments) - min(moments)) if len(moments) > 1 else 0.0
 
-    chosen: list[Frame] = []
     picks: list[Pick] = []
     seen_people: set[int] = set()
     for frame in (pinned or []):
-        chosen.append(frame)
         seen_people.update(frame.people)
         picks.append(Pick(frame.media_id, "выбран человеком", source="manual"))
 
-    remaining = [frame for frame in frames if frame.media_id not in
-                 {item.media_id for item in picks}]
+    pinned_ids = {item.media_id for item in picks}
+    remaining = [candidate for candidate in available
+                 if candidate.frame.media_id not in pinned_ids]
+    for frame in pinned or []:
+        selected = _Candidate.of(frame)
+        for candidate in remaining:
+            candidate.observe(selected)
     while remaining and len(picks) < limit:
         best = None
-        for frame in remaining:
-            distinct, crowd = _novelty(frame, chosen)
-            gap = _time_gap(frame, chosen, span)
+        for index, candidate in enumerate(remaining):
+            frame = candidate.frame
+            distinct = candidate.distinct
+            gap = candidate.gap(span)
             fresh = [person for person in frame.people if person not in seen_people]
             # Близкий круг весит больше прочих: подборка делается для семьи, и
             # «кто на снимке» для неё важнее, чем «сколько там людей».
             weight = sum(1.5 if person in frame.circle else 1.0 for person in fresh)
             value = (W_QUALITY * ranks[frame.media_id] + W_DISTINCT * distinct
                      + W_PEOPLE * min(weight, 3.0) / 3.0 + W_TIME * gap
-                     - W_CROWD * crowd)
+                     - W_CROWD * candidate.crowd
+                     - (W_DISTINCT if frame.flat else 0))
             # Ничья разрешается меньшим идентификатором: отбор обязан быть
             # воспроизводимым, иначе «пересобрать» означало бы «получить другое».
             key = (-value, frame.media_id)
             if best is None or key < best[0]:
-                best = (key, frame, distinct, gap, fresh)
+                best = (key, index, distinct, gap, fresh)
 
-        _, frame, distinct, gap, fresh = best
-        picks.append(Pick(frame.media_id, _reason(frame, distinct, gap, fresh, names)))
-        chosen.append(frame)
+        _, index, distinct, gap, fresh = best
+        selected = remaining.pop(index)
+        frame = selected.frame
+        picks.append(Pick(frame.media_id, _reason(frame, distinct, gap, fresh),
+                          first_people=tuple(fresh)))
         seen_people.update(frame.people)
-        remaining = [item for item in remaining if item.media_id != frame.media_id]
+        for candidate in remaining:
+            candidate.observe(selected)
     return picks
 
 
@@ -380,9 +403,17 @@ def build(conn, scope_type: str, scope_value: str, *, title: str | None = None,
     подборка, а разовый вывод команды. Именно манифест позволяет заменить в ней
     кадр и рассчитывать, что замена переживёт пересчёт.
     """
+    story = plan(conn, scope_type, scope_value, title=title, limit=limit)
+    story.manifest_id = save(conn, story, author=author)
+    return story
+
+
+def plan(conn, scope_type: str, scope_value: str, *, title: str | None = None,
+         limit: int = DEFAULT_LIMIT) -> Story:
+    """Рассчитывает будущий манифест по одному снимку каталога."""
     if not 1 <= limit <= MAX_LIMIT:
         raise ReviewError(f"размер подборки вне диапазона 1…{MAX_LIMIT}: {limit}")
-    if scope_type == SCOPE_PLACE:
+    if scope_type in (SCOPE_PLACE, SCOPE_CURATED):
         # Кадры места ищутся по числу, а манифест — по строке области. Пока
         # строка сохранялась как введена, «12» и «012» были одним местом и
         # двумя подборками: пересборка второй не видела ручных замен первой.
@@ -392,8 +423,6 @@ def build(conn, scope_type: str, scope_value: str, *, title: str | None = None,
         raise ReviewError(
             f"в области {scope_type} {scope_value!r} нет проиндексированных кадров")
 
-    names = {row["id"]: row["name"] for row in conn.execute(
-        "SELECT id, name FROM people")}
     manifest = _manifest_row(conn, scope_type, scope_value)
     if manifest is not None:
         # Пересборка идёт под тем написанием, под которым область создана:
@@ -409,14 +438,12 @@ def build(conn, scope_type: str, scope_value: str, *, title: str | None = None,
         raise ReviewError(f"минимальный размер подборки — {len(pinned)}: "
                           "увеличьте размер или снимите закрепление кадров")
 
-    picks = compose(frames, limit=limit, names=names, pinned=pinned)
-    story = Story(scope_type=scope_type, scope_value=scope_value,
-                  title=title or (manifest["title"] if manifest else scope_value),
-                  limit=limit, picks=picks,
-                  total=_scope_total(conn, scope_type, scope_value),
-                  considered=len(frames))
-    story.manifest_id = _save(conn, story, author=author)
-    return story
+    picks = compose(frames, limit=limit, pinned=pinned)
+    return Story(scope_type=scope_type, scope_value=scope_value,
+                 title=title or (manifest["title"] if manifest else scope_value),
+                 limit=limit, picks=picks,
+                 total=_scope_total(conn, scope_type, scope_value),
+                 considered=len(frames))
 
 
 def _pinned(conn, frames: list[Frame], media_ids: list[int]) -> list[Frame]:
@@ -463,7 +490,7 @@ def _manifest_row(conn, scope_type: str, scope_value: str) -> dict | None:
     return dict(row) if row else None
 
 
-def _save(conn, story: Story, *, author: str) -> int:
+def save(conn, story: Story, *, author: str = "user") -> int:
     now = utcnow()
     conn.execute(
         "INSERT INTO story_manifests (scope_type, scope_value, title, limit_frames, "
@@ -480,6 +507,11 @@ def _save(conn, story: Story, *, author: str) -> int:
             "INSERT INTO story_items (manifest_id, position, media_id, source, "
             "reason) VALUES (?,?,?,?,?)",
             (manifest_id, position, pick.media_id, pick.source, pick.reason))
+        conn.executemany(
+            "INSERT INTO story_item_people (manifest_id, position, person_id, ordinal) "
+            "VALUES (?,?,?,?)",
+            ((manifest_id, position, person_id, ordinal)
+             for ordinal, person_id in enumerate(pick.first_people)))
     audit(conn, action="story-build", object_type="story", object_id=manifest_id,
           old_value=None, new_value=f"{story.scope_type}:{story.scope_value}",
           batch_id=None, author=author)
@@ -505,7 +537,7 @@ def manifest(conn, manifest_id: int) -> dict | None:
 
 def items(conn, manifest_id: int) -> list[dict]:
     """Кадры подборки вместе с тем, что нужно, чтобы их показать."""
-    return [dict(row) for row in conn.execute(
+    rows = [dict(row) for row in conn.execute(
         "SELECT i.position, i.media_id, i.source, i.reason, f.rel_path, "
         "       md.cache_key, ed.effective_at AS taken_at "
         "FROM story_items i "
@@ -513,15 +545,63 @@ def items(conn, manifest_id: int) -> list[dict]:
         "JOIN media_effective_dates ed ON ed.media_id = f.id "
         "LEFT JOIN media_derivatives md ON md.media_id = f.id "
         "WHERE i.manifest_id = ? ORDER BY i.position", (manifest_id,))]
+    names: dict[int, list[str]] = {}
+    for row in conn.execute(
+            "SELECT s.position, p.name FROM story_item_people s JOIN people p "
+            "ON p.id = s.person_id WHERE s.manifest_id = ? ORDER BY s.position, s.ordinal",
+            (manifest_id,)):
+        names.setdefault(row["position"], []).append(row["name"])
+    for row in rows:
+        first_people = names.get(row["position"])
+        if first_people and row["reason"].startswith("первое появление"):
+            row["reason"] = row["reason"].replace(
+                "первое появление", "первое появление: " + ", ".join(first_people), 1)
+    return rows
+
+
+def replacements(conn, story: dict, position: int, *, offset: int = 0,
+                 limit: int = 121) -> list[dict]:
+    """Кандидаты на замену: серия, ближайшее время, остальная область."""
+    focus = conn.execute(
+        "SELECT i.media_id, ed.effective_at FROM story_items i "
+        "JOIN media_effective_dates ed ON ed.media_id = i.media_id "
+        "WHERE i.manifest_id = ? AND i.position = ?", (story["id"], position)).fetchone()
+    if focus is None:
+        raise ReviewError(f"в подборке нет позиции {position}")
+    query = """
+        WITH same_series AS (
+            SELECT s.media_id FROM series_members seed JOIN series_members s
+            ON s.series_id = seed.series_id WHERE seed.media_id = ?
+        )
+        SELECT f.id, f.rel_path, md.cache_key, ed.effective_at AS taken_at,
+               CASE WHEN f.id IN (SELECT media_id FROM same_series) THEN 0
+                    WHEN ABS(julianday(ed.effective_at) - julianday(?)) < 15.01 / 1440 THEN 1
+                    ELSE 2 END AS priority
+        FROM media_files f
+        JOIN media_effective_dates ed ON ed.media_id = f.id
+        LEFT JOIN media_derivatives md ON md.media_id = f.id
+        WHERE f.state = 'indexed'
+        AND (f.id IN (SELECT media_id FROM same_series) OR {condition})
+        AND NOT EXISTS (SELECT 1 FROM story_items i WHERE i.manifest_id = ?
+                        AND i.media_id = f.id)
+        ORDER BY priority, ed.effective_at IS NULL, ed.effective_at, f.id LIMIT ? OFFSET ?
+    """
+    scope = story["scope_type"]
+    params = _scope_params(scope, story["scope_value"])
+    return [dict(row) for row in conn.execute(
+        query.format(condition=_SCOPE_CONDITIONS[scope]),
+        (focus["media_id"], focus["effective_at"], *params, story["id"], limit, offset))]
 
 
 def replace(conn, manifest_id: int, position: int, media_id: int, *,
-            author: str = "user") -> None:
+            author: str = "user", expected_media: int | None = None) -> None:
     """Замена кадра человеком. Помечается `manual` и переживает пересборку."""
     row = conn.execute("SELECT media_id FROM story_items WHERE manifest_id = ? "
                        "AND position = ?", (manifest_id, position)).fetchone()
     if row is None:
         raise ReviewError(f"в подборке нет позиции {position}")
+    if expected_media is not None and row["media_id"] != expected_media:
+        raise ReviewError("кадр на этой позиции изменился — откройте подборку заново")
     if conn.execute("SELECT 1 FROM media_files WHERE id = ? AND state = 'indexed'",
                     (media_id,)).fetchone() is None:
         raise ReviewError(f"кадра {media_id} нет в индексе")
@@ -532,6 +612,8 @@ def replace(conn, manifest_id: int, position: int, media_id: int, *,
     conn.execute("UPDATE story_items SET media_id = ?, source = 'manual', "
                  "reason = 'выбран человеком' WHERE manifest_id = ? AND position = ?",
                  (media_id, manifest_id, position))
+    conn.execute("DELETE FROM story_item_people WHERE manifest_id = ? AND position = ?",
+                 (manifest_id, position))
     conn.execute("UPDATE story_manifests SET updated_at = ? WHERE id = ?",
                  (utcnow(), manifest_id))
     audit(conn, action="story-replace", object_type="story", object_id=manifest_id,

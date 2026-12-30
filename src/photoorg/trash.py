@@ -1106,7 +1106,7 @@ def purge(config, conn, batch_ids: list[str], *, author: str = AUTHOR,
         # ушёл во время удаления, оставляем строки до повторной проверки.
         try:
             source_changed |= archivegate.identity_of(files_root) != identity
-        except OSError:
+        except (OSError, archivegate.UnsafePath):
             source_changed = True
         if source_changed:
             result.failed.append((str(files_root), "каталог пакета сменился или недоступен"))

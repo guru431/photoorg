@@ -99,8 +99,7 @@ def test_token_in_url_moves_to_a_httponly_cookie(server):
     assert headers["Location"] == "/"
     cookie = headers["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
-    # Значением cookie служит подписанная метка времени, а не сам токен: срок
-    # сессии обязан проверять сервер, а не только браузер.
+    # Случайный идентификатор не раскрывает секрет входа.
     value = cookie.split(";", 1)[0].split("=", 1)[1]
     assert session.session.token not in value
     assert session.session.matches(value)
@@ -253,6 +252,20 @@ def test_the_session_is_extended_on_every_request(server):
     _, headers, _ = session.get("/")
     assert "Max-Age=604800" in headers["Set-Cookie"], (
         "cookie обязана переставляться на каждом запросе")
+
+
+def test_logout_revokes_only_that_browser_until_logout_all(server):
+    a, b = Client(server), Client(server)
+    a.login()
+    b.login()
+    assert a.post("/logout", {"csrf": "wrong"}, raw=True, csrf=False)[0] == 403
+    status, headers, _ = a.post("/logout", {}, raw=True)
+    assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
+    assert a.get("/")[0] == 401
+    assert b.get("/")[0] == 200
+    a.login()
+    assert b.post("/logout-all", {}, raw=True)[0] == 303
+    assert b.get("/")[0] == a.get("/")[0] == 401
 
 
 def test_repeated_wrong_passwords_start_to_wait(indexed):
@@ -432,12 +445,13 @@ def test_no_archive_link_escapes_the_prefix(client):
     # считается по всем архивам сразу, и префикс одного из них означал бы, что
     # у справочника есть архив-владелец.
     allowed = ("/a/main/", "/static/", "/people", "/archives", "/privacy/")
+    exact_routes = {"/a/main", "/logout", "/logout-all"}
     for path in PAGES:
         body = client.get(path)[2].decode("utf-8")
         for value in _ATTRIBUTE.findall(body):
             if not value.startswith("/"):
                 continue
-            assert value == "/a/main" or value.startswith(allowed), \
+            assert value in exact_routes or value.startswith(allowed), \
                 f"{path}: ссылка мимо префикса {value}"
 
 

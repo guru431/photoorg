@@ -149,3 +149,34 @@ def test_clear_reports_access_denied_and_can_be_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(embcache.os, "remove", remove)
     assert embcache.clear(tmp_path) == 1
     assert not target.exists()
+
+
+def test_current_matrix_mapping_is_closed_and_stale_revisions_are_ignored(conn, tmp_path, monkeypatch):
+    original = embcache.load(conn, tmp_path)
+    probe = np.array([1., 0.], dtype=np.float32)
+    conn.execute("BEGIN")
+    try:
+        assert embcache.cached_top(conn, tmp_path, probe, exclude=1, limit=1) == [(0., -3)]
+        with monkeypatch.context() as patch:
+            patch.setattr(embcache.paths, "network_filesystem", lambda _path: "SMB")
+            assert embcache.cached_top(conn, tmp_path, probe, exclude=None, limit=2) is None
+    finally:
+        conn.rollback()
+
+    conn.execute("UPDATE face_embeddings SET vector = ? WHERE face_id = 3", (probe.tobytes(),))
+    conn.commit()
+    conn.execute("BEGIN")
+    try:
+        assert embcache.cached_top(conn, tmp_path, probe, exclude=None, limit=2) is None
+    finally:
+        conn.rollback()
+    (embcache.root(tmp_path) / f"vectors-{original.fingerprint}.npy").unlink()
+
+
+def test_clear_removes_an_interrupted_matrix_publication(tmp_path):
+    base = embcache.root(tmp_path)
+    base.mkdir()
+    interrupted = base / ".vectors-test.npy.unfinished.part"
+    interrupted.write_bytes(b"synthetic matrix")
+    assert embcache.clear(tmp_path) == 1
+    assert not interrupted.exists()

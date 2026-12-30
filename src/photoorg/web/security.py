@@ -29,11 +29,16 @@ Loopback механизмом защиты не считается (раздел
 from __future__ import annotations
 
 import hmac
+import os
+import re
 import secrets
+import sqlite3
+import threading
 import time
 from hashlib import sha256
 from http.cookies import SimpleCookie
 from math import ceil
+from pathlib import Path
 
 from .. import passwords
 
@@ -51,6 +56,8 @@ TOKEN_FIELD = "token"
 #: пользуются, пароль не спрашивают вовсе. Прежние сутки означали ежедневный
 #: поход за токеном в конфигурацию на сервере — решение владельца 2026-08-10.
 SESSION_MAX_AGE = 7 * 24 * 3600
+SESSION_ABSOLUTE_AGE = 30 * 24 * 3600
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{43}")
 
 ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 LOOPBACK_ADDRESSES = ("127.0.0.1", "::1", "localhost")
@@ -112,16 +119,12 @@ class Session:
     выбрасывает из интерфейса), а пароль из него не восстановить, не сломав
     scrypt.
 
-    Само значение cookie не равно токену ни в одном из режимов: это метка
-    времени выдачи и её подпись (`issue` / `matches`). Иначе `Max-Age` исполнял
-    бы только обычный браузер, а скопированное значение принималось бы
-    бессрочно — вопреки обещанной скользящей неделе (FINDINGS, 2026-08-12).
-    Отозвать выданные значения по-прежнему можно только сменой секрета: подпись
-    выводится из него.
+    Cookie содержит случайный идентификатор. В хранилище записывается его
+    производное значение, привязанное к текущей конфигурации входа.
     """
 
     def __init__(self, token: str | None = None, *,
-                 password_hash: str | None = None) -> None:
+                 password_hash: str | None = None, store: Path | None = None) -> None:
         self.password_hash = password_hash
         self.ephemeral = not token and not password_hash
         if password_hash:
@@ -130,40 +133,77 @@ class Session:
         else:
             self.token = token or secrets.token_urlsafe(32)
         self.csrf = hmac.new(self.token.encode(), b"csrf", sha256).hexdigest()
+        self.lock = threading.Lock()
+        self.scope = hmac.new(self.token.encode(), b"web-session-scope", sha256).hexdigest()
+        if self.ephemeral:
+            store = None
+        if store is not None:
+            store.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                descriptor = os.open(store, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(descriptor)
+        self.store = sqlite3.connect(store or ":memory:", check_same_thread=False,
+                                     isolation_level=None, timeout=1.0)
+        self.store.execute(
+            "CREATE TABLE IF NOT EXISTS web_sessions ("
+            "id TEXT PRIMARY KEY, scope TEXT NOT NULL, created INTEGER NOT NULL, "
+            "last_seen INTEGER NOT NULL) WITHOUT ROWID")
+
+    def close(self) -> None:
+        with self.lock:
+            self.store.close()
 
     def _same_token(self, candidate: str | None) -> bool:
-        return bool(candidate) and hmac.compare_digest(self.token, candidate)
+        return isinstance(candidate, str) and hmac.compare_digest(
+            self.token.encode(), candidate.encode())
 
     def issue(self, now: float | None = None) -> str:
-        """Значение cookie: время выдачи и подпись этого времени.
-
-        Подписывается именно время, потому что проверять срок обязан сервер.
-        Пока значением cookie был сам токен, `Max-Age` исполнял только обычный
-        браузер: скопированное значение принималось бессрочно — и после семи
-        суток, и после перезапуска, — хотя документы обещают скользящую неделю
-        (FINDINGS, 2026-08-12). Подделать метку нельзя, не зная токена; узнать
-        токен по cookie нельзя, не сломав HMAC.
-        """
+        """Создаёт независимую сессию браузера."""
         stamp = int(now if now is not None else time.time())
-        return f"{stamp}.{self._sign(stamp)}"
+        identifier = secrets.token_urlsafe(32)
+        with self.lock:
+            self.store.execute("DELETE FROM web_sessions WHERE "
+                               "last_seen < ? OR created < ?",
+                               (stamp - SESSION_MAX_AGE, stamp - SESSION_ABSOLUTE_AGE))
+            self.store.execute("INSERT INTO web_sessions VALUES (?,?,?,?)",
+                               (self._key(identifier), self.scope, stamp, stamp))
+        return identifier
 
-    def _sign(self, stamp: int) -> str:
-        return hmac.new(self.token.encode(), str(stamp).encode(), sha256).hexdigest()
+    def _key(self, identifier: str) -> str:
+        return hmac.new(self.token.encode(), identifier.encode(), sha256).hexdigest()
 
-    def matches(self, candidate: str | None, now: float | None = None) -> bool:
-        """Годится ли cookie: подпись верна и срок не вышел."""
-        stamp, _, signature = (candidate or "").partition(".")
-        # Метка — целые секунды Unix, подпись — 64 ASCII-символа.
-        if not (1 <= len(stamp) <= 12 and stamp.isascii() and stamp.isdigit()
-                and len(signature) == sha256().digest_size * 2 and signature.isascii()):
+    def matches(self, candidate: str | None, now: float | None = None,
+                *, touch: bool = False) -> bool:
+        if not candidate or SESSION_ID.fullmatch(candidate) is None:
             return False
-        issued_at = int(stamp)
-        if not hmac.compare_digest(self._sign(issued_at), signature):
-            return False
-        age = (now if now is not None else time.time()) - issued_at
-        # Отрицательный возраст — метка из будущего: перевод часов назад не
-        # должен продлевать сессию бесконечно, поэтому запас всего минута.
-        return -60 <= age <= SESSION_MAX_AGE
+        stamp = int(now if now is not None else time.time())
+        key = self._key(candidate)
+        with self.lock:
+            row = self.store.execute("SELECT created, last_seen FROM web_sessions "
+                                     "WHERE id=? AND scope=?", (key, self.scope)).fetchone()
+            if row is None:
+                return False
+            created, seen = row
+            if not (-60 <= stamp - seen <= SESSION_MAX_AGE
+                    and -60 <= stamp - created <= SESSION_ABSOLUTE_AGE):
+                return False
+            if touch and stamp - seen >= 60:
+                updated = self.store.execute("UPDATE web_sessions SET last_seen=? "
+                                             "WHERE id=? AND last_seen<?", (stamp, key, stamp))
+                if updated.rowcount == 0:
+                    return self.store.execute("SELECT 1 FROM web_sessions WHERE id=?",
+                                              (key,)).fetchone() is not None
+            return True
+
+    def revoke(self, identifier: str, *, all_sessions: bool = False) -> None:
+        with self.lock:
+            if all_sessions:
+                self.store.execute("DELETE FROM web_sessions WHERE scope=?", (self.scope,))
+            else:
+                self.store.execute("DELETE FROM web_sessions WHERE id=?", (self._key(identifier),))
 
     def accepts_secret(self, candidate: str | None) -> bool:
         """Годится ли введённое в форму входа.
@@ -186,7 +226,8 @@ class Session:
         return self.ephemeral and self._same_token(candidate)
 
     def csrf_ok(self, candidate: str | None) -> bool:
-        return bool(candidate) and hmac.compare_digest(self.csrf, candidate)
+        return isinstance(candidate, str) and hmac.compare_digest(
+            self.csrf.encode(), candidate.encode())
 
     def sign_preview(self, snapshot: bytes) -> str:
         return hmac.new(self.token.encode(), b"preview\0" + snapshot, sha256).hexdigest()
@@ -194,7 +235,8 @@ class Session:
     def preview_ok(self, signature: str, snapshot: bytes) -> bool:
         return hmac.compare_digest(self.sign_preview(snapshot).encode(), signature.encode())
 
-    def cookie_header(self, root_path: str = "") -> str:
+    def cookie_header(self, root_path: str = "", *, secure: bool = False,
+                      identifier: str | None = None, clear: bool = False) -> str:
         """Заголовок установки сессии, ограниченный префиксом монтирования.
 
         `Path` — не украшение. Под префиксом интерфейс делит origin с соседями
@@ -204,17 +246,17 @@ class Session:
         разделяет сайты, а не пути одного сайта. На своём имени
         (`photos.example.org`) префикса нет, и `Path=/` верен.
 
-        Secure не ставится намеренно: локальный запуск идёт по http (loopback
-        либо LAN), и с этим флагом cookie там не сохранилась бы вовсе. На
-        сервере трафик идёт по TLS, а открытый порт того же имени закрывает
-        HSTS Apache с `includeSubDomains` — браузер, получивший cookie по https,
-        на http это имя уже не зовёт (docs/privacy.md).
+        За Unix-сокетом браузер работает по HTTPS. Прямой запуск по HTTP
+        сохраняет доступ на локальном компьютере.
         """
         prefix = "/" + (root_path or "").strip("/")
         if prefix != "/":
             prefix += "/"
-        return (f"{SESSION_COOKIE}={self.issue()}; Path={prefix}; HttpOnly; "
-                f"SameSite=Strict; Max-Age={SESSION_MAX_AGE}")
+        value = "" if clear else (identifier or self.issue())
+        max_age = 0 if clear else SESSION_MAX_AGE
+        return (f"{SESSION_COOKIE}={value}; Path={prefix}; HttpOnly; "
+                f"SameSite=Strict; Max-Age={max_age}"
+                + ("; Secure" if secure else ""))
 
 
 class Throttle:
@@ -326,18 +368,24 @@ def host_allowed(header: str | None, port: int | None,
 
 
 def origin_allowed(origin: str | None, port: int | None,
-                   extra: tuple[str, ...] = ()) -> bool:
+                   extra: tuple[str, ...] = (), *, host: str | None = None) -> bool:
     """Тот ли это origin. Пустой и `null` — не тот."""
     if not origin or origin == "null":
         return False
-    for scheme in ("http://", "https://"):
-        if origin.startswith(scheme):
-            return host_allowed(origin[len(scheme):], port, extra)
-    return False
+    scheme = "https://" if port is None else "http://"
+    if not origin.startswith(scheme):
+        return False
+    authority = origin[len(scheme):].lower()
+    if not host_allowed(authority, port, extra) or not host:
+        return False
+    default_port = ":443" if port is None else ":80"
+    return authority.removesuffix(default_port) == host.strip().lower().removesuffix(
+        default_port)
 
 
 def same_origin_request(origin: str | None, fetch_site: str | None,
-                        port: int | None, extra: tuple[str, ...] = ()) -> bool:
+                        port: int | None, extra: tuple[str, ...] = (), *,
+                        host: str | None = None) -> bool:
     """Небезопасный запрос пришёл со страницы этого же сервера.
 
     Заголовок `Origin` шлют не все браузеры и не во всех случаях; там, где его
@@ -346,7 +394,7 @@ def same_origin_request(origin: str | None, fetch_site: str | None,
     правящая базу.
     """
     if origin:
-        return origin_allowed(origin, port, extra)
+        return origin_allowed(origin, port, extra, host=host)
     return (fetch_site or "").strip().lower() in ("same-origin", "none")
 
 

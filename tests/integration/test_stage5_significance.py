@@ -218,6 +218,21 @@ def test_one_confirmed_face_from_the_circle_protects_the_frame(conn, handle, arc
     assert verdicts(conn)[archive["media"]["circle"]] == significance.HAS_CIRCLE
 
 
+def test_circle_confirmation_survives_loss_of_a_detection(conn, handle, archive):
+    son = add_person(conn, handle, "Сын", circle=True)
+    old, surviving = archive["faces"]["circle"]
+    people_mod.confirm(conn, old, son)
+    people_mod.mark_not_in_directory(conn, surviving)
+    conn.execute("UPDATE face_assignments SET face_id=NULL WHERE face_id=?", (old,))
+    conn.execute("DELETE FROM face_detections WHERE id=?", (old,))
+    media_id = archive["media"]["circle"]
+    row = significance.verdict_of(conn, media_id)
+    assert row["verdict"] == significance.HAS_CIRCLE
+    assert row["circle_faces"] == 1
+    with pytest.raises(ReviewError):
+        significance.guard(conn, [media_id])
+
+
 def test_suggestion_never_makes_a_frame_a_candidate(conn, handle, archive):
     """Предположение системы не осуждает кадр и не спасает его.
 

@@ -107,9 +107,27 @@ def test_a_token_session_is_unchanged_by_the_password_mode():
 def test_session_parser_rejects_fields_outside_the_cookie_format():
     session = security.Session("x" * 43)
     now = 1_800_000_000
-    stamp, signature = session.issue(now).split(".")
-    assert not session.matches(f"000{stamp}.{signature}", now)
-    assert not session.matches(f"{stamp}.{'é' * len(signature)}", now)
+    identifier = session.issue(now)
+    assert not session.matches(f"000{identifier}", now)
+    assert not session.matches("é" * len(identifier), now)
+
+
+def test_persistent_session_revocation_is_shared_and_does_not_change_secret(tmp_path):
+    store = tmp_path / "web-sessions.sqlite3"
+    first = security.Session("x" * 43, store=store)
+    a = first.issue()
+    b = first.issue()
+    first.close()
+    second = security.Session("x" * 43, store=store)
+    try:
+        assert second.matches(a) and second.matches(b)
+        second.revoke(a)
+        assert not second.matches(a) and second.matches(b)
+        second.revoke(b, all_sessions=True)
+        assert not second.matches(b)
+        assert second.accepts_secret("x" * 43)
+    finally:
+        second.close()
 
 
 def test_the_session_lasts_a_week_and_stays_in_the_prefix():

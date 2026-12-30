@@ -23,9 +23,9 @@
 {% endmacro %}
 
 {# Одна карточка лица. Сходство показывается всегда и всегда как число. #}
-{% macro figure(prefix, csrf, item, checkbox=false) %}
+{% macro figure(prefix, csrf, item, checkbox=false, origin="", photo_context="") %}
 <figure>
-  <a href="{{ prefix }}/media/{{ item.media_id }}">{{ picture(prefix, item) }}</a>
+  <a href="{{ prefix }}/media/{{ item.media_id }}{% if photo_context %}?from={{ photo_context | urlencode }}{% endif %}">{{ picture(prefix, item) }}</a>
   {# `get`, а не точка: у эталона нет ни сходства, ни отрыва, и отсутствующий
      ключ обязан давать «—», а не падение шаблона на форматировании. #}
   <figcaption>
@@ -42,6 +42,7 @@
   {%- else %}
   <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="origin" value="{{ origin }}">
     <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
     <button name="action" value="not-in-directory"
             title="этого человека нет в справочнике">нет в справочнике</button>
@@ -51,7 +52,7 @@
 {% endmacro %}
 
 {# Сетка предположений: по каждому лицу три ответа, и ни одного по умолчанию. #}
-{% macro decisions(prefix, csrf, items, person_id) %}
+{% macro decisions(prefix, csrf, items, person_id, origin="") %}
 {% if not items %}
 <p class="muted">Пусто.</p>
 {% else %}
@@ -64,6 +65,7 @@
       {{ item.get("quality_bin") or "?" }}</figcaption>
     <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="origin" value="{{ origin }}">
       <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
       <input type="hidden" name="person" value="{{ person_id }}">
       <button name="action" value="confirm">да</button>

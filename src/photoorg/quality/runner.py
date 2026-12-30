@@ -238,8 +238,8 @@ class Analyzer:
                     "laplacian_var, laplacian_half, tenengrad, reblur_ratio, "
                     "hf_mf_ratio, sharp_blocks, informative, score, iso, camera_model, "
                     "source_pixels, analysis_side, jpeg_quality, is_scan, "
-                    "detail_ratio, source, updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?) "
+                    "detail_ratio, source, updated_at, clipped_fraction, gradient_anisotropy) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(media_id) DO UPDATE SET "
                     "analysis_run_id=excluded.analysis_run_id, "
                     "laplacian_var=excluded.laplacian_var, "
@@ -253,7 +253,9 @@ class Analyzer:
                     "analysis_side=excluded.analysis_side, "
                     "jpeg_quality=excluded.jpeg_quality, is_scan=excluded.is_scan, "
                     "detail_ratio=excluded.detail_ratio, source=excluded.source, "
-                    "updated_at=excluded.updated_at",
+                    "updated_at=excluded.updated_at, peer_score=NULL, "
+                    "clipped_fraction=excluded.clipped_fraction, "
+                    "gradient_anisotropy=excluded.gradient_anisotropy",
                     (outcome["media_id"], run_id, outcome["laplacian_var"],
                      outcome["laplacian_half"], outcome["tenengrad"],
                      outcome["reblur_ratio"], outcome["hf_mf_ratio"],
@@ -261,7 +263,7 @@ class Analyzer:
                      item["camera_model"], item["source_pixels"],
                      outcome["analysis_side"], outcome["jpeg_quality"],
                      int(_is_scan(item)), _detail_ratio(outcome), outcome["source"],
-                     utcnow()))
+                     utcnow(), outcome["clipped_fraction"], outcome["gradient_anisotropy"]))
                 self.counters.analyzed += 1
                 if outcome["source"] == SOURCE_PREVIEW:
                     self.counters.from_preview += 1
@@ -285,16 +287,19 @@ class Analyzer:
         """Пересчитывает score по всем сохранённым признакам сразу."""
         conn = self.conn
         rows = [dict(row) for row in conn.execute(
-            "SELECT media_id, laplacian_var, tenengrad, reblur_ratio, hf_mf_ratio, "
-            "sharp_blocks FROM quality_results ORDER BY media_id")]
+            "SELECT q.media_id, laplacian_var, tenengrad, reblur_ratio, hf_mf_ratio, "
+            "sharp_blocks, is_scan, q.camera_model, substr(ed.effective_at, 1, 4) AS year "
+            "FROM quality_results q LEFT JOIN media_effective_dates ed ON ed.media_id=q.media_id "
+            "ORDER BY q.media_id")]
         if not rows:
             return 0
         values = feat.scores(rows)
+        peers = feat.peer_scores(rows, values)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.executemany("UPDATE quality_results SET score = ? WHERE media_id = ?",
-                             [(score, row["media_id"])
-                              for score, row in zip(values, rows)])
+            conn.executemany(
+                "UPDATE quality_results SET score = ?, peer_score = ? WHERE media_id = ?",
+                [(score, peer, row["media_id"]) for score, peer, row in zip(values, peers, rows)])
             conn.commit()
         except BaseException:  # прерывание — тоже откат, см. `_store`
             conn.rollback()
@@ -493,17 +498,23 @@ def build_series(config: Config, conn, *, window: int = SERIES_WINDOW_SECONDS,
     try:
         # Чтение — под `finally`, как у прохода резкости: отказ здесь оставлял
         # закоммиченную строку прогона `running` (FINDINGS, 2026-09-26).
+        prepared = dependencies.prepare(conn, "series")
         groups = find_series(conn, window=window)
-        manual = {row["id"]: row["best_media_id"] for row in conn.execute(
-            "SELECT id, best_media_id FROM series WHERE best_source = 'manual'")}
-        manual_by_member = {}
-        if manual:
-            for row in conn.execute(
-                    "SELECT series_id, media_id FROM series_members WHERE series_id IN ("
-                    + ",".join("?" * len(manual)) + ")", list(manual)):
-                manual_by_member.setdefault(row["series_id"], set()).add(row["media_id"])
-
         conn.execute("BEGIN IMMEDIATE")
+        manual_by_best: dict[int, list[tuple[int, set[int]]]] = {}
+        previous_members: dict[int, set[int]] = {}
+        for row in conn.execute(
+                "SELECT s.id, s.best_media_id, m.media_id FROM series s "
+                "JOIN series_members m ON m.series_id = s.id "
+                "JOIN media_files f ON f.id = m.media_id "
+                "WHERE s.best_source = 'manual' AND f.state = 'indexed' ORDER BY s.id"):
+            series_id = row["id"]
+            if series_id not in previous_members:
+                members_of_series: set[int] = set()
+                previous_members[series_id] = members_of_series
+                manual_by_best.setdefault(row["best_media_id"], []).append(
+                    (series_id, members_of_series))
+            previous_members[series_id].add(row["media_id"])
         conn.execute("DELETE FROM series_members")
         conn.execute("DELETE FROM series")
 
@@ -511,13 +522,15 @@ def build_series(config: Config, conn, *, window: int = SERIES_WINDOW_SECONDS,
             ordered = sorted(members,
                              key=lambda row: (_order_key(row["score"]), row["id"]))
             best, source = ordered[0]["id"], "score"
-            # Ручной выбор переживает пересчёт: он факт, а не предположение.
+            # При объединении серий выигрывает решение с наибольшим
+            # пересечением прежнего состава с новой группой.
             member_ids = {row["id"] for row in members}
-            for series_id, previous in manual.items():
-                if previous in member_ids and manual_by_member.get(series_id,
-                                                                   set()) <= member_ids:
-                    best, source = previous, "manual"
-                    break
+            manual = [(len(old_members & member_ids), -series_id, previous)
+                      for previous in member_ids
+                      for series_id, old_members in manual_by_best.get(previous, ())]
+            if manual:
+                _, _, best = max(manual)
+                source = "manual"
 
             cursor = conn.execute(
                 "INSERT INTO series (analysis_run_id, camera_model, started_at, "
@@ -534,7 +547,7 @@ def build_series(config: Config, conn, *, window: int = SERIES_WINDOW_SECONDS,
             counters.series_frames += len(members)
         # Реестр зависимостей (раздел 12.2): серии посчитаны при этом состоянии
         # дат и перцептивных хешей — по нему видно, устарели ли они потом.
-        dependencies.stamp(conn, "series", run_id=run_id)
+        dependencies.stamp(conn, "series", run_id=run_id, prepared=prepared)
         conn.commit()
     except KeyboardInterrupt:
         # Прерывание тоже откатывается: `finally` ниже коммитит соединение, и
@@ -622,29 +635,32 @@ def set_best(conn, series_id: int, media_id: int) -> None:
 
 CANDIDATES_QUERY = """
 SELECT 'нулевой файл' AS reason, f.id AS media_id, f.rel_path, f.size,
-       f.content_hash, NULL AS score, NULL AS keep_media_id, NULL AS group_ref
+       f.content_hash, NULL AS score, NULL AS keep_media_id, NULL AS group_ref,
+       NULL AS keep_path
 FROM media_files f WHERE f.state = 'indexed' AND f.size = 0
 
 UNION ALL
-SELECT 'повреждён', f.id, f.rel_path, f.size, f.content_hash, NULL, NULL, e.category
+SELECT 'повреждён', f.id, f.rel_path, f.size, f.content_hash, NULL, NULL, e.category, NULL
 FROM media_files f JOIN file_errors e ON e.media_id = f.id
 WHERE e.resolved_at IS NULL AND e.category IN ('corrupt', 'unsupported')
 
 UNION ALL
 SELECT 'точная копия', f.id, f.rel_path, f.size, f.content_hash, NULL,
-       g.preferred_media_id, 'group ' || g.id
+       g.preferred_media_id, 'group ' || g.id, keep.rel_path
 FROM duplicate_members d
 JOIN duplicate_groups g ON g.id = d.group_id
 JOIN media_files f ON f.id = d.media_id
+LEFT JOIN media_files keep ON keep.id = g.preferred_media_id
 WHERE g.kind = 'exact' AND g.group_class = 'copy'
   AND d.media_id <> g.preferred_media_id
 
 UNION ALL
 SELECT 'худший кадр серии', f.id, f.rel_path, f.size, f.content_hash,
-       COALESCE(qf.score, q.score), s.best_media_id, 'series ' || s.id
+       COALESCE(qf.score, q.score), s.best_media_id, 'series ' || s.id, keep.rel_path
 FROM series_members m
 JOIN series s ON s.id = m.series_id
 JOIN media_files f ON f.id = m.media_id
+LEFT JOIN media_files keep ON keep.id = s.best_media_id
 LEFT JOIN quality_results q ON q.media_id = m.media_id
 LEFT JOIN quality_face_results qf ON qf.media_id = m.media_id
 WHERE m.media_id <> s.best_media_id
@@ -670,21 +686,14 @@ def export_candidates(config: Config, conn, path: Path | None = None) -> Path:
     with fileops.publishing(target, encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle, delimiter=";")
         writer.writerow(CANDIDATES_COLUMNS)
-        keep_paths = {}
-        rows = list(conn.execute(CANDIDATES_QUERY))
-        wanted = {row["keep_media_id"] for row in rows if row["keep_media_id"]}
-        if wanted:
-            placeholders = ",".join("?" * len(wanted))
-            keep_paths = {row["id"]: row["rel_path"] for row in conn.execute(
-                f"SELECT id, rel_path FROM media_files WHERE id IN ({placeholders})",
-                list(wanted))}
-        for row in rows:
+        for row in conn.execute(CANDIDATES_QUERY):
             writer.writerow([
-                row["reason"], row["media_id"], row["rel_path"], row["size"],
+                row["reason"], row["media_id"], fileops.spreadsheet_text(row["rel_path"]),
+                row["size"],
                 row["content_hash"] or "",
                 f'{row["score"]:.3f}' if row["score"] is not None else "",
                 row["keep_media_id"] or "",
-                keep_paths.get(row["keep_media_id"], ""), row["group_ref"] or "",
+                fileops.spreadsheet_text(row["keep_path"] or ""), row["group_ref"] or "",
             ])
     return target
 

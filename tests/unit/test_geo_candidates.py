@@ -197,7 +197,7 @@ def test_a_failure_after_the_loop_still_closes_the_run(config, tmp_path, monkeyp
     from photoorg import db, dependencies
     from photoorg.geo import trackruns
 
-    def broken(conn, key, *, run_id=None):
+    def broken(conn, key, *, run_id=None, prepared=None):
         raise error
 
     monkeypatch.setattr(dependencies, "stamp", broken)

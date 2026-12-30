@@ -35,13 +35,14 @@ import re
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
 from ..db import utcnow
 from ..review import AUTHOR, ReviewError, audit
 from . import offsets as offsets_mod
 from . import points as points_mod
-from .geometry import centroid, haversine
-from .tracks import TrackIndex, epoch_to_iso, iso_to_epoch
+from .geometry import centroid, haversine, slerp
+from .tracks import TrackIndex, epoch_to_iso
 
 STATUS_SUGGESTED = "suggested"
 STATUS_CONFIRMED = "confirmed"
@@ -204,6 +205,9 @@ def resolve_offset(active: dict, frame: dict) -> tuple[int, str]:
     отсутствие сдвига. Последний вариант не отказ — он честно оплачивается
     увеличением неопределённости.
     """
+    moment = recorded_instant(frame["taken_at"])
+    if moment is not None and moment.tzinfo is not None:
+        return int(moment.utcoffset().total_seconds()), "exif-timezone"
     found = offsets_mod.offset_for(active, frame["rel_path"], frame["taken_at"],
                                    frame["camera_model"], media_id=frame["id"])
     if found:
@@ -269,11 +273,8 @@ def match_frame(index: TrackIndex, moment: int, settings: dict, *,
                    and span_seconds <= settings["interpolate_below"])
     if interpolate:
         share = (moment - index.times[before]) / span_seconds if span_seconds else 0.0
-        latitude = index.latitudes[before] + share * (index.latitudes[after]
-                                                      - index.latitudes[before])
-        start_lon = index.longitudes[before]
-        delta_lon = (index.longitudes[after] - start_lon + 180) % 360 - 180
-        longitude = (start_lon + share * delta_lon + 180) % 360 - 180
+        latitude, longitude = slerp((index.latitudes[before], index.longitudes[before]),
+                                    (index.latitudes[after], index.longitudes[after]), share)
         anchor = before
         method = METHOD_INTERPOLATED
     else:
@@ -285,9 +286,14 @@ def match_frame(index: TrackIndex, moment: int, settings: dict, *,
             before = before if before == anchor else None
             after = after if after == anchor else None
 
+    accuracy = index.accuracies[anchor]
+    if interpolate:
+        accuracy = max(accuracy if accuracy is not None else DEFAULT_ACCURACY_M,
+                       index.accuracies[after] if index.accuracies[after] is not None
+                       else DEFAULT_ACCURACY_M)
     uncertainty = uncertainty_of(
         gap_seconds=int(gap), span_m=span_m, span_seconds=int(span_seconds),
-        accuracy_m=index.accuracies[anchor], offset_method=offset_method,
+        accuracy_m=accuracy, offset_method=offset_method,
         interpolated=interpolate)
     if uncertainty > settings["max_uncertainty_m"]:
         return None, "too_uncertain"
@@ -447,15 +453,16 @@ def group_counts(conn, group_key: str) -> dict[str, int]:
 
 def frames_of(conn, group_key: str, *, status: str | None = None,
               limit: int = 500, offset: int = 0) -> list[dict]:
+    status_filter = "" if status is None else " AND c.status = ?"
+    parameters = [group_key] if status is None else [group_key, status]
     return [dict(row) for row in conn.execute(
         "SELECT c.*, f.rel_path, md.cache_key, "
-        "ed.effective_at AS taken_at "
+        "f.effective_at AS taken_at "
         "FROM geo_candidates c JOIN media_files f ON f.id = c.media_id "
-        "JOIN media_effective_dates ed ON ed.media_id = c.media_id "
         "LEFT JOIN media_derivatives md ON md.media_id = c.media_id "
-        "WHERE c.group_key = ? AND f.state='indexed' AND (? IS NULL OR c.status=?) "
-        "ORDER BY taken_at, c.media_id LIMIT ? OFFSET ?",
-        (group_key, status, status, limit, offset))]
+        "WHERE c.group_key = ? AND f.state='indexed'" + status_filter
+        + " ORDER BY taken_at, c.media_id LIMIT ? OFFSET ?",
+        (*parameters, limit, offset))]
 
 
 def _suggestions(conn, group_key: str) -> list[dict]:
@@ -833,14 +840,14 @@ def summary(conn) -> dict:
         "(SELECT COUNT(*) FROM live WHERE date_stale = 1) AS date_stale, "
         "(SELECT COUNT(*) FROM live WHERE date_stale = 1 "
         "  AND status = 'confirmed') AS date_stale_confirmed, "
-        "(SELECT COUNT(*) FROM track_points WHERE duplicate = 0) AS points, "
+        "(SELECT COUNT(*) FROM track_points WHERE duplicate = 0 AND outlier = 0) AS points, "
         "(SELECT COUNT(*) FROM track_sources) AS sources").fetchone()
     return dict(row)
 
 
 def time_bounds(conn) -> tuple[int | None, int | None]:
     row = conn.execute("SELECT MIN(ts_utc) AS first, MAX(ts_utc) AS last "
-                       "FROM track_points WHERE duplicate = 0").fetchone()
+                       "FROM track_points WHERE duplicate = 0 AND outlier = 0").fetchone()
     return (row["first"], row["last"]) if row else (None, None)
 
 
@@ -852,4 +859,17 @@ def iso_bounds(conn) -> tuple[str | None, str | None]:
 def local_epoch(taken_at: str | None) -> int | None:
     """Дата съёмки как эпоха. Наивное значение трактуется как UTC: разница с
     настоящим UTC и есть та поправка, которую подбирает этап 7б.2."""
-    return iso_to_epoch((taken_at or "").rstrip("Z"))
+    moment = recorded_instant(taken_at)
+    if moment is None:
+        return None
+    return int(moment.replace(tzinfo=timezone.utc).timestamp())
+
+
+def recorded_instant(taken_at: str | None) -> datetime | None:
+    value = (taken_at or "").strip()
+    if "T" not in value and " " not in value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None

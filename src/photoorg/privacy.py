@@ -58,7 +58,7 @@ from . import config as config_mod
 from . import db
 from . import directory as directory_mod
 from . import logging as applog
-from . import paths, purge
+from . import fileops, paths, purge
 from .config import ConfigError
 from .media import cache, packstore
 
@@ -167,6 +167,8 @@ def personal_locations(config) -> list[Location]:
                  "идентификаторы кадров и людей; пути — на уровне DEBUG", True),
         Location("[backup].path", str(config.backup.path), "tree",
                  "полные копии базы, включая биометрию", True),
+        Location("stoplist.txt", str(config.storage.root / "stoplist.txt"), "file",
+                 "имена для барьера приватности Git", True),
     ]
     if previews:
         items.insert(3, Location(
@@ -206,9 +208,16 @@ def personal_locations(config) -> list[Location]:
             "[map].pack", str(config.map.pack), "file",
             "офлайн-пакет подложки: те же просмотренные области одним файлом",
             True))
+        items.append(Location(
+            "[map].pack.part", str(config.map.pack) + ".part", "file",
+            "незавершённый контейнер просмотренных областей карты", True))
+    index = config_mod.pack_index(config)
     items.append(Location(
-        "map-pack.sqlite3", str(config_mod.pack_index(config)), "sqlite",
+        "map-pack.sqlite3", str(index), "sqlite",
         "оглавление офлайн-пакета карты: координаты тайлов и смещения", True))
+    items.append(Location(
+        "map-pack.sqlite3.part", str(index) + ".part", "sqlite",
+        "рабочий индекс офлайн-пакета карты и его журналы", True))
 
     if config.trash.enabled:
         # Корзина появилась вместе с удалением файлов (этап 2) и стала новым
@@ -333,6 +342,16 @@ def space_locations(space, configs=None) -> list[Location]:
     items = [Location(
         "photoorg.directory", str(space.directory), "sqlite",
         "имена, псевдонимы, годы рождения и эталоны лиц — биометрия", True)]
+    items.append(Location("stoplist.txt", str(space.root / "data" / "stoplist.txt"),
+                          "file", "имена для барьера приватности Git", True))
+    items.append(Location("web-sessions.sqlite3", str(space.sessions), "sqlite",
+                          "сроки и обезличенные идентификаторы входов", True))
+    settings = [space.root / "config.toml", space.root / "photoorg.toml",
+                *sorted(space.root.glob("config-*.toml")),
+                *(entry.config_path for entry in space.archives if entry.config_path)]
+    items += [Location("локальная конфигурация", str(path), "file",
+                       "рабочие пути, имена хостов и настройки доступа",
+                       True, wipeable=False) for path in settings]
     for config in (configs if configs is not None else archive_configs(space)):
         for item in personal_locations(config):
             items.append(replace(item, name=f"архив {config.archive_id}: {item.name}"))
@@ -400,7 +419,7 @@ def wipe_machine(space, *, dry_run: bool = False) -> WipeResult:
     if not dry_run:
         applog.detach_file_handlers()
 
-    locks = [space.directory.with_name("person-forget.lock"),
+    locks = [directory_mod.lock_path(space.directory), space.directory.with_name("person-forget.lock"),
              *(config.storage.lock_file for config in configs)]
     controls = [path for item in temporary for path in (
         item.config_path, item.root / (scratch.CLOSING if item.closing else scratch.MARKER))]
@@ -440,6 +459,8 @@ def wipe_machine(space, *, dry_run: bool = False) -> WipeResult:
             continue
         if not location.wipeable:
             remaining_trash.append(location)
+            if location.name == "локальная конфигурация":
+                result.checklist.append(f"Проверить и убрать личные настройки: {location.path}")
         elif not dry_run:
             result.leftovers.append((location.name, location.path,
                                      location.files))
@@ -563,6 +584,8 @@ _ARCHIVE_COUNTS = (
      True, True, ""),
     ("предположений о нём",
      "SELECT COUNT(*) FROM face_suggestions WHERE person_id = ?", False, True, ""),
+    ("упоминаний в семейных историях",
+     "SELECT COUNT(*) FROM story_item_people WHERE person_id = ?", False, True, ""),
     ("снимков отмены решений",
      "SELECT COUNT(*) FROM face_assignment_undo WHERE person_id = ?1 OR person_key = ?1",
      False, True, ""),
@@ -618,17 +641,58 @@ def person_catalog_exists(config) -> bool:
     return True
 
 
-def _archive_places(conn, archive_id: str, person_id: int) -> list[PersonPlace]:
-    return [PersonPlace(f"архив {archive_id}", what, _count(conn, query, person_id),
-                        biometric=biometric, residue=residue, note=note)
-            for what, query, biometric, residue, note in _ARCHIVE_COUNTS]
+def _archive_places(conn, config, person_id: int) -> list[PersonPlace]:
+    place = f"архив {config.archive_id}"
+    items = [PersonPlace(place, what, _count(conn, query, person_id),
+                         biometric=biometric, residue=residue, note=note)
+             for what, query, biometric, residue, note in _ARCHIVE_COUNTS]
+    items.append(PersonPlace(place, "необработанных удалений вырезок лиц",
+                             pending_face_crops(conn), biometric=True,
+                             note="Ключи очереди не содержат идентификаторов людей."))
+    items.append(PersonPlace(place, "контейнеров с непроверенными остатками вырезок лиц",
+                             crop_pack_residue(config), biometric=True,
+                             note="В удалённых сегментах нельзя определить принадлежность человеку."))
+    return items
+
+
+def pending_face_crops(conn) -> int:
+    return int(conn.execute("SELECT COUNT(*) FROM cache_deletions WHERE kind = 'face-crops'")
+               .fetchone()[0])
+
+
+def crop_pack_residue(config) -> int:
+    """Сверяет индекс с физическими файлами, включая потерянный индекс и хвосты."""
+    root = Path(paths.extended(packstore.packs_root(config.storage.cache)))
+    kind = cache.KIND_FACE_CROPS
+    try:
+        listing = os.scandir(root)
+    except FileNotFoundError:
+        packs = {}
+    else:
+        with listing as files:
+            packs = {file.name: file.stat().st_size for file in files
+                     if file.name.startswith(f"{kind}-") and file.name.endswith(".pack")}
+    index = packstore.index_path(config)
+    try:
+        index.stat()
+    except FileNotFoundError:
+        return len(packs)
+    handle = db.connect(index, read_only=True)
+    try:
+        registered = {f"{kind}-{number:04d}.pack": live
+                      for number, live in handle.execute(
+                          "SELECT number, live FROM pack_files WHERE kind = ?", (kind,))}
+    finally:
+        handle.close()
+    return sum(name not in registered or actual > registered[name]
+               for name, actual in packs.items())
 
 
 def archive_person_remains(config, person_id: int) -> bool:
     conn = db.connect(config.storage.database, read_only=True)
     try:
         return any(place.residue and place.count
-                   for place in _archive_places(conn, config.archive_id, person_id))
+                   for place in _archive_places(conn, config, person_id))
     finally:
         conn.close()
 
@@ -680,7 +744,7 @@ def person_map(space, person_id: int) -> PersonMap:
             if person_catalog_exists(config):
                 conn = db.connect(config.storage.database, read_only=True)
                 try:
-                    found.places.extend(_archive_places(conn, entry.id, person_id))
+                    found.places.extend(_archive_places(conn, config, person_id))
                 finally:
                     conn.close()
             found.checked_archives[entry.id] = identity
@@ -758,7 +822,6 @@ def write_receipt(config, payload: dict) -> Path:
     атомарен: он переехал бы через границу тома.
     """
     root = Path(config.storage.reports)
-    root.mkdir(parents=True, exist_ok=True)
     stamp = payload["created_at"].replace(":", "").replace("-", "")[:15]
     # Псевдоним — свободный ввод (`person add --alias`, пакет восстановления), и
     # в имя файла он идёт только безопасными знаками: `/` и `..` уводили
@@ -768,21 +831,8 @@ def write_receipt(config, payload: dict) -> Path:
     safe_alias = re.sub(r"[^\w-]", "_", payload["alias"])
     target = root / (f"forget-receipt-{safe_alias[:40]}-{stamp}-"
                      f"{payload['person_id']}-{uuid.uuid4().hex}.json")
-    temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
-                             encoding="utf-8")
-        os.replace(paths.extended(str(temporary)), paths.extended(str(target)))
-    except BaseException as exc:
-        # Незавершённая квитанция тоже содержит персональные данные, но в
-        # выборку latest_receipt не входит и сама оттуда никогда не исчезнет.
-        try:
-            Path(paths.extended(str(temporary))).unlink(missing_ok=True)
-        except OSError as cleanup_error:
-            exc.add_note(f"Не удалось удалить временную квитанцию {temporary}: "
-                         f"{cleanup_error}")
-        raise
-    return target
+    return fileops.publish_text(target, json.dumps(payload, ensure_ascii=False, indent=2),
+                                durable=True)
 
 
 def latest_receipt(config, person_id: int) -> dict | None:

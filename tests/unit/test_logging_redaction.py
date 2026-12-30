@@ -61,6 +61,14 @@ def test_posix_paths_are_redacted(text):
     assert applog.redact(text) == "<path>"
 
 
+@pytest.mark.parametrize("path", [r'C:\Private photos\Family names\photo.jpg',
+                                  r'\\fileserver\Private share\Family names\photo.jpg',
+                                  '/mnt/Private photos/Family names/photo.jpg'])
+def test_spaced_paths_do_not_leave_personal_suffixes(path):
+    assert applog.redact(f"failed: {path}") == "failed: <path>"
+    assert applog.redact(f"failed: {path!r} (denied)") == "failed: '<path>' (denied)"
+
+
 @pytest.mark.parametrize("text", [
     "/media/42",                    # адрес запроса — единственная зацепка в 500-й
     "/a/main/thumb/42",

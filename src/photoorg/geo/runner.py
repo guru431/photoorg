@@ -310,6 +310,8 @@ def cluster(config: Config, conn, *, eps_m: float = DEFAULT_EPS_M,
         manual = places_mod.manual_places(conn)
         counters.manual_places = len(manual)
         existing = places_mod.cluster_places(conn)
+        manual_index = places_mod.PlaceIndex(manual)
+        existing_index = places_mod.PlaceIndex(existing)
 
         # Ручная привязка человека переживает пересчёт: она факт, а не предположение.
         keep = {row["media_id"] for row in conn.execute(
@@ -324,15 +326,13 @@ def cluster(config: Config, conn, *, eps_m: float = DEFAULT_EPS_M,
         for row in rows:
             if row["media_id"] in keep:
                 continue
-            place, distance = places_mod.nearest(manual, row["latitude"],
-                                                 row["longitude"])
+            place, distance = manual_index.nearest(row["latitude"], row["longitude"])
             if place is not None:
                 assignments[row["media_id"]] = (place["id"], distance,
                                                 places_mod.SOURCE_MANUAL_PLACE)
                 counters.in_manual_place += 1
                 continue
-            place, distance = places_mod.nearest(existing, row["latitude"],
-                                                 row["longitude"])
+            place, distance = existing_index.nearest(row["latitude"], row["longitude"])
             if place is not None:
                 assignments[row["media_id"]] = (place["id"], distance,
                                                 places_mod.SOURCE_EXISTING_PLACE)
@@ -358,7 +358,10 @@ def cluster(config: Config, conn, *, eps_m: float = DEFAULT_EPS_M,
 
         conn.execute("BEGIN IMMEDIATE")
 
-        taken: set[int] = set()
+        # Занятые места сохраняют геометрию: соседний кластер не вытесняет их
+        # текущие кадры и ручные привязки.
+        taken = {place_id for place_id, _, _ in assignments.values()}
+        taken.update(before[media_id] for media_id in keep if media_id in before)
         for indexes in clusters.values():
             members = [unresolved[index] for index in indexes]
             points = [(row["latitude"], row["longitude"]) for row in members]

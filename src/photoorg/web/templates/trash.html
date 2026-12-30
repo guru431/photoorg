@@ -134,7 +134,11 @@ path = "\\\\fileserver\\dd$\\Temp\\photoorg-trash"</pre>
 {{ ui.pager(prefix ~ '/trash', batch_query ~ ('&failures=1' if failures else ''), item_offset,
             item_limit, item_total, parameter='item_offset') }}
 
-{% if not batch.purged_at and not incomplete %}
+{% if batch.restored_at %}
+<p>Пакет возвращён в архив {{ batch.restored_at[:19] | replace('T', ' ') }}</p>
+{% elif batch.purged_at %}
+<p>Пакет уничтожен {{ batch.purged_at[:19] | replace('T', ' ') }}</p>
+{% elif not incomplete %}
 <form method="post" action="{{ prefix }}/trash/purge">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="batch" value="{{ batch.batch_id }}">

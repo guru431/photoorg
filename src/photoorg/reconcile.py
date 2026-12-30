@@ -44,10 +44,11 @@ UNVERIFIABLE = "unverifiable"
 # периода такой кадр сравнивается как все, с периодом уходит в `undated`.
 EXTERNAL = """
 SELECT f.id, f.rel_path, f.size, f.content_hash, f.content_hash_algo,
-       ed.effective_at AS taken_at, mm.camera_model
+       ed.effective_at AS taken_at, mm.camera_model, md.cache_key
 FROM media_files f
 LEFT JOIN media_effective_dates ed ON ed.media_id = f.id
 LEFT JOIN media_metadata mm ON mm.media_id = f.id
+LEFT JOIN media_derivatives md ON md.media_id = f.id
 WHERE f.state = 'indexed'
 ORDER BY ed.effective_at IS NULL, ed.effective_at, f.id
 """
@@ -223,7 +224,8 @@ def compare(external_conn, known: set[str], *, first_day: str | None = None,
             continue
         item = {"id": row["id"], "rel_path": row["rel_path"],
                 "size": row["size"], "taken_at": row["taken_at"],
-                "camera": row["camera_model"], "sha256": row["content_hash"]}
+                "camera": row["camera_model"], "sha256": row["content_hash"],
+                "cache_key": row["cache_key"]}
         inside = _within(row["taken_at"], first_day, last_day)
         if inside is None:
             found.undated.append(item)

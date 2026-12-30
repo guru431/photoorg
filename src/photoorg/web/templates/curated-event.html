@@ -20,10 +20,10 @@
 {% if items %}
 <div class="grid">
   {%- for row in items %}
-  <a href="{{ prefix }}/media/{{ row.id }}">
+  <a class="cell" href="{{ prefix }}/media/{{ row.id }}">
     {%- if row.cache_key %}
     <img src="{{ prefix }}/thumb/{{ row.id }}" alt="" loading="lazy">
-    {%- else %}<span class="pill">без миниатюры</span>{% endif %}
+    {%- else %}<div class="empty">без миниатюры</div>{% endif %}
   </a>
   {%- endfor %}
 </div>
@@ -34,25 +34,13 @@
 </p>
 {% endif %}
 
-{# Кнопка существует, только пока у события есть хоть одна папка: у пустого
-   состава `members[0]` — undefined, и форма уходила с пустой областью, то есть
-   просила собрать историю ни по чему (FINDINGS, 2026-08-15). #}
-{% if event.members %}
+{% if items %}
 <form method="post" action="{{ prefix }}/story/build">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <input type="hidden" name="scope" value="event">
-  <input type="hidden" name="value" value="{{ event.members[0].rel_dir }}">
+  <input type="hidden" name="scope" value="curated">
+  <input type="hidden" name="value" value="{{ event.id }}">
   <input type="hidden" name="title" value="{{ event.title }}">
-  <button type="submit">Собрать историю по первой папке</button>
+  <button type="submit">Собрать историю события</button>
 </form>
-<p class="muted">
-  История собирается по одной папке: отбор кадров (`stories.py`) работает с
-  одной областью, и склеивать две здесь значило бы делать это молча и не тем
-  алгоритмом, которым он объясняет свой выбор.
-</p>
-{% else %}
-<p class="muted">
-  Собирать историю не по чему: в событии не осталось ни одной папки.
-</p>
 {% endif %}
 {% endblock %}

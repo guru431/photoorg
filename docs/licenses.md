@@ -27,9 +27,19 @@
 | Pillow | 12.3.0 | MIT-CMU | — | pip, `requirements.lock` | не требуется |
 | NumPy | 2.5.1 | BSD-3-Clause | — | pip | не требуется |
 | opencv-python-headless | 5.0.0.93 | Apache-2.0 | — | pip | не требуется |
-| ONNX Runtime | 1.28.0 | MIT | — | pip | не требуется |
+| onnxruntime (ONNX Runtime) | 1.28.0 | MIT | — | pip | не требуется |
+| fastapi | 0.136.1 | MIT | — | pip | не требуется |
+| starlette | 1.4.1 | BSD-3-Clause | — | pip | не требуется |
+| uvicorn | 0.40.0 | BSD-3-Clause | — | pip | не требуется |
+| jinja2 | 3.1.6 | BSD-3-Clause | — | pip | не требуется |
+| httpx | 0.28.1 | BSD-3-Clause | — | pip | не требуется |
+| python-multipart | 0.0.32 | Apache-2.0 | — | pip | не требуется |
+| pydantic | 2.13.4 | MIT | — | pip | не требуется |
 | pytest | 9.1.1 | MIT | — | pip (dev) | не требуется |
+| pytest-timeout | 2.4.0 | MIT | — | pip (dev) | не требуется |
+| ruff | 0.15.22 | MIT | — | pip (dev) | не требуется |
 | ExifTool | 13.59 | Artistic License / GPL v1+ | — | загрузка пользователем в `data/tools/exiftool/` | текст лицензии рядом с исполняемым файлом |
+| age | проверено с 1.4.0 | BSD-3-Clause | — | устанавливается отдельно для команд шифрования | [Лицензия age](https://github.com/FiloSottile/age/blob/v1.4.0/LICENSE) |
 | Детектор лиц `det_10g.onnx` | InsightFace `buffalo_l` (release v0.7) | MIT (код InsightFace) | **не установлена, `unresolved`** | загрузка `scripts/fetch_models.py` в `data/models/` | указание InsightFace как источника весов |
 | Эмбеддер лиц `w600k_r50.onnx` | InsightFace `buffalo_l` (release v0.7) | MIT (код InsightFace) | **не установлена, `unresolved`** | загрузка `scripts/fetch_models.py` в `data/models/` | указание InsightFace как источника весов |
 | Оценка возраста и пола `genderage.onnx` | InsightFace `buffalo_l` (release v0.7) | MIT (код InsightFace) | **не установлена, `unresolved`** | загрузка `scripts/fetch_models.py` в `data/models/` | указание InsightFace как источника весов |

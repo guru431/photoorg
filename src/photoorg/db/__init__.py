@@ -73,6 +73,7 @@ def connect(database: Path, *, read_only: bool = False,
         if not (read_only or immutable):
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA secure_delete = ON")
     except BaseException:
         conn.close()
         raise

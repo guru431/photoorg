@@ -29,10 +29,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import locking
 from .db import BUSY_TIMEOUT_MS, file_uri, get_state, set_state, utcnow
 from .review import ReviewError
 
@@ -136,6 +138,7 @@ def connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection:
         if not read_only:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA secure_delete = ON")
             ensure(conn)
             if identity(conn) is None:
                 conn.execute("INSERT OR IGNORE INTO directory_state VALUES (?,?,?)",
@@ -204,6 +207,28 @@ def resolve(conn: sqlite3.Connection,
     return connect(directory), True
 
 
+@contextmanager
+def write_transaction(conn: sqlite3.Connection):
+    """Захватывает транзакцию справочника до проверок уникальности."""
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def lock_path(directory_path: Path) -> Path:
+    return Path(directory_path).with_name("directory.lock")
+
+
+def write_lock(directory_path: Path, *, purpose: str) -> locking.WriterLock:
+    """Координирует длительные операции рабочего пространства между процессами."""
+    return locking.WriterLock(lock_path(directory_path), purpose=purpose)
+
+
 # --- версия -----------------------------------------------------------------
 
 def identity(conn: sqlite3.Connection) -> str | None:
@@ -230,8 +255,28 @@ def bump(conn: sqlite3.Connection) -> int:
 
 # --- люди -------------------------------------------------------------------
 
+def _check_alias(conn: sqlite3.Connection, alias: str, *, person_id: int = 0) -> None:
+    if conn.execute(
+        "SELECT 1 FROM directory_people WHERE alias = ?1 AND id <> ?2 "
+        "UNION ALL SELECT 1 FROM forget_outbox WHERE alias = ?1 LIMIT 1",
+        (alias, person_id),
+    ).fetchone():
+        raise DirectoryError(f"псевдоним {alias} занят")
+
+
+def birth_year_of(value: int | str | None) -> int | None:
+    if value is None or value == "":
+        return None
+    text = str(value)
+    if (len(text) != 4 or not text.isascii() or not text.isdecimal()
+            or not 1800 <= int(text) <= datetime.now(timezone.utc).year + 1):
+        raise DirectoryError("Год рождения должен быть указан четырьмя цифрами в разумном диапазоне")
+    return int(text)
+
+
 def next_alias(conn: sqlite3.Connection) -> str:
-    used = {row["alias"] for row in conn.execute("SELECT alias FROM directory_people")}
+    used = {row[0] for row in conn.execute(
+        "SELECT alias FROM directory_people UNION SELECT alias FROM forget_outbox")}
     index = 1
     while f"P{index:02d}" in used:
         index += 1
@@ -239,7 +284,7 @@ def next_alias(conn: sqlite3.Connection) -> str:
 
 
 def add_person(conn: sqlite3.Connection, name: str, *, alias: str | None = None,
-               birth_year: int | None = None, notes: str | None = None,
+               birth_year: int | str | None = None, notes: str | None = None,
                inner_circle: bool = False) -> int:
     """Заводит человека. `inner_circle` — признак, а не украшение: по нему
     отбираются кадры близкого круга, и создание без него превращало восстановленную
@@ -247,12 +292,11 @@ def add_person(conn: sqlite3.Connection, name: str, *, alias: str | None = None,
     name = (name or "").strip()
     if not name:
         raise DirectoryError("имя человека пустое")
+    birth_year = birth_year_of(birth_year)
     if conn.execute("SELECT 1 FROM directory_people WHERE name = ?", (name,)).fetchone():
         raise DirectoryError(f"человек «{name}» уже есть в справочнике")
     alias = (alias or "").strip() or next_alias(conn)
-    if conn.execute("SELECT 1 FROM directory_people WHERE alias = ?",
-                    (alias,)).fetchone():
-        raise DirectoryError(f"псевдоним {alias} занят")
+    _check_alias(conn, alias)
 
     now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     # Журнал удаления адресуется по person_id и переживает саму запись.
@@ -271,7 +315,8 @@ def add_person(conn: sqlite3.Connection, name: str, *, alias: str | None = None,
 
 def people(conn: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in conn.execute(
-        "SELECT * FROM directory_people ORDER BY name")]
+        "SELECT p.* FROM directory_people p WHERE NOT EXISTS (SELECT 1 FROM forget_outbox f "
+        "WHERE f.person_id = p.id) ORDER BY p.name")]
 
 
 def person(conn: sqlite3.Connection, person_id: int) -> dict | None:
@@ -290,6 +335,12 @@ def update_person(conn: sqlite3.Connection, person_id: int, **fields) -> None:
         return
     if person(conn, person_id) is None:
         raise DirectoryError(f"человека {person_id} нет в справочнике")
+    if conn.execute("SELECT 1 FROM forget_outbox WHERE person_id = ?", (person_id,)).fetchone():
+        raise DirectoryError(f"удаление человека {person_id} уже начато")
+    if "alias" in fields:
+        _check_alias(conn, fields["alias"], person_id=person_id)
+    if "birth_year" in fields:
+        fields["birth_year"] = birth_year_of(fields["birth_year"])
     assignments = ", ".join(f"{name} = ?" for name in fields)
     conn.execute(f"UPDATE directory_people SET {assignments}, updated_at = ? "
                  "WHERE id = ?", (*fields.values(), utcnow(), person_id))
@@ -329,12 +380,23 @@ def project(conn: sqlite3.Connection, archive_conn: sqlite3.Connection) -> int:
     оставшийся в архиве после исчезновения из справочника, — это работа для
     `forget`, а не повод стереть чужие решения молча.
     """
-    check_pair(conn, archive_conn)
-    instance = identity(conn)
+    # Проекция занимает архив до чтения справочника. Если чтение началось до
+    # барьера удаления, очистка дождётся этой архивной транзакции.
+    if not archive_conn.in_transaction:
+        archive_conn.execute("BEGIN IMMEDIATE")
+    owns_read = not conn.in_transaction
+    if owns_read:
+        conn.execute("BEGIN")
+    try:
+        check_pair(conn, archive_conn)
+        instance = identity(conn)
+        rows = people(conn)
+        current = version(conn)
+    finally:
+        if owns_read:
+            conn.rollback()
     if instance is not None:
         set_state(archive_conn, IDENTITY_KEY, instance)
-    rows = people(conn)
-    current = version(conn)
     for row in rows:
         archive_conn.execute(
             "INSERT INTO people (id, name, alias, birth_year, notes, "
@@ -350,6 +412,15 @@ def project(conn: sqlite3.Connection, archive_conn: sqlite3.Connection) -> int:
              row["threshold_delta"], row["active"], row["inner_circle"],
              row["created_at"], row["updated_at"], current))
     return len(rows)
+
+
+def projection_drift(conn: sqlite3.Connection, archive_conn: sqlite3.Connection) -> int:
+    """Сколько записей справочника ещё не отражены в каталоге."""
+    check_pair(conn, archive_conn)
+    fields = ("name", "alias", "birth_year", "notes", "threshold_delta", "active", "inner_circle")
+    local = {row["id"]: tuple(row[name] for name in fields) for row in archive_conn.execute(
+        "SELECT id, " + ", ".join(fields) + " FROM people")}
+    return sum(local.get(row["id"]) != tuple(row[name] for name in fields) for row in people(conn))
 
 
 # --- прототипы --------------------------------------------------------------
@@ -382,8 +453,12 @@ def publish(conn: sqlite3.Connection, archive_conn: sqlite3.Connection,
     from .faces.identity import geom_key  # noqa: PLC0415 — faces тянет NumPy
 
     now = utcnow()
+    available = {row[0] for row in conn.execute(
+        "SELECT id FROM directory_people EXCEPT SELECT person_id FROM forget_outbox")}
     published_keys: set[tuple[int, str]] = set()
     for row in archive_conn.execute(PUBLISH_QUERY):
+        if row["person_id"] not in available:
+            continue
         key = f"{row['media_id']}:" + geom_key(row["bbox_x"], row["bbox_y"],
                                                 row["bbox_w"], row["bbox_h"])
         published_keys.add((row["person_id"], key))
@@ -425,6 +500,8 @@ def refresh_cache(conn: sqlite3.Connection, archive_conn: sqlite3.Connection,
     total = 0
     for row in conn.execute(
             "SELECT * FROM directory_prototypes WHERE origin_archive <> ? "
+            "AND NOT EXISTS (SELECT 1 FROM forget_outbox f "
+            "WHERE f.person_id = directory_prototypes.person_id) "
             "ORDER BY person_id, id", (archive_id,)):
         archive_conn.execute(
             "INSERT INTO directory_prototype_cache (prototype_id, person_id, vector, "

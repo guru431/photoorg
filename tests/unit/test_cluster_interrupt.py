@@ -77,12 +77,12 @@ def test_ctrl_c_inside_the_store_keeps_previous_clusters(config, conn, monkeypat
     medoid_of = cluster.medoid_of
     calls: list[int] = []
 
-    def interrupted(vectors, members):
+    def interrupted(vectors, members, **kwargs):
         # Первый кластер записан целиком, прерывание приходит на втором.
         calls.append(1)
         if len(calls) == 2:
             raise KeyboardInterrupt
-        return medoid_of(vectors, members)
+        return medoid_of(vectors, members, **kwargs)
 
     monkeypatch.setattr(cluster, "medoid_of", interrupted)
     with pytest.raises(KeyboardInterrupt):

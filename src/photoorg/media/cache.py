@@ -117,26 +117,34 @@ def kind_of(root: str | os.PathLike[str]) -> str | None:
 
 
 def read(root: str | os.PathLike[str], key: str) -> bytes | None:
-    """Содержимое объекта кэша: сперва россыпью, потом из контейнера.
+    """Содержимое объекта кэша: сначала локальный индекс контейнеров."""
+    kind = kind_of(root)
+    if kind:
+        backend = store(root)
+        packed = backend.read(kind, key)
+        if packed is not None or backend.buried(kind, key):
+            return packed
+    return read_loose(root, key)
 
-    Порядок именно такой: упаковка — состояние, в которое архив переходит
-    постепенно, и «часть объектов ещё россыпью» обязано работать. Обратный
-    порядок означал бы серые прямоугольники на время миграции.
-    """
+
+def read_loose(root: str | os.PathLike[str], key: str) -> bytes | None:
+    """Читает пофайловую копию для диагностики и ремонта кэша."""
     try:
         with open(path_for(root, key), "rb") as handle:
             return handle.read()
     except OSError:
-        pass
-    kind = kind_of(root)
-    return store(root).read(kind, key) if kind else None
+        return None
 
 
 def exists(root: str | os.PathLike[str], key: str) -> bool:
-    if os.path.isfile(path_for(root, key)):
-        return True
     kind = kind_of(root)
-    return bool(kind and store(root).has(kind, key))
+    if kind:
+        backend = store(root)
+        if backend.has(kind, key):
+            return True
+        if backend.buried(kind, key):
+            return False
+    return os.path.isfile(path_for(root, key))
 
 
 def write(root: str | os.PathLike[str], key: str, data: bytes) -> int:
@@ -157,19 +165,9 @@ def write(root: str | os.PathLike[str], key: str, data: bytes) -> int:
         _replace(temporary, target, data)
     kind = kind_of(root)
     if kind:
-        # Публикация ключа отменяет его надгробие. Ключ вырезки лица собран из
-        # id файла и номера лица, поэтому повторная детекция публикует **тот же**
-        # ключ: надгробие прежнего удаления, оставшись, заставило бы упаковку
-        # выбросить новую, ещё нужную вырезку.
-        #
-        # Снимается надгробие **после** `os.replace`, а не до него. Обратный
-        # порядок оставлял окно, в котором надгробия уже нет, а нового объекта
-        # ещё нет: обрыв в этом окне (или параллельная упаковка, успевшая
-        # прочитать прежние байты) публиковал в контейнер вырезку, которую
-        # человек велел стереть (FINDINGS, 2026-08-30). Зеркальное окно — файл
-        # уже есть, надгробие ещё стоит — закрывает `pack_loose`: он сверяет
-        # время файла с временем надгробия и свежий не удаляет.
-        store(root).untomb(kind, key)
+        # Повторное получение вырезки публикует тот же ключ. Удаляем прежнюю
+        # строку из контейнера и снимаем надгробие после публикации файла.
+        store(root).drop(kind, key, tombstone=False)
     return len(data)
 
 
@@ -322,7 +320,8 @@ def _live_reference(conn, kind: str, key: str) -> bool:
     return False
 
 
-def sweep_deletions(conn, cache_root: Path, *, previews_root=None, limit: int | None = None) -> dict:
+def sweep_deletions(conn, cache_root: Path, *, previews_root=None, limit: int | None = None,
+                    kind: str | None = None) -> dict:
     """Доводит до конца отложенные удаления. Возвращает счётчики.
 
     Строка закрывается только после того, как объекта нет ни россыпью, ни в
@@ -331,10 +330,15 @@ def sweep_deletions(conn, cache_root: Path, *, previews_root=None, limit: int | 
     """
     from ..db import utcnow  # noqa: PLC0415
 
-    query = "SELECT id, kind FROM cache_deletions ORDER BY id"
+    query = "SELECT id, kind FROM cache_deletions"
+    params = ()
+    if kind is not None:
+        query += " WHERE kind = ?"
+        params = (kind,)
+    query += " ORDER BY id"
     if limit:
         query += f" LIMIT {int(limit)}"
-    rows = [dict(row) for row in conn.execute(query)]
+    rows = [dict(row) for row in conn.execute(query, params)]
     done = failed = 0
     blind = blind_kinds(cache_root, {row["kind"] for row in rows}) if rows else {}
     for item in rows:

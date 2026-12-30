@@ -1649,6 +1649,99 @@ WHERE media_id IN (
 """
 
 
+STORY_PEOPLE_AND_SEARCH_REVISIONS = """
+CREATE TABLE story_item_people (
+    manifest_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (manifest_id, position, person_id),
+    FOREIGN KEY (manifest_id, position)
+        REFERENCES story_items(manifest_id, position) ON DELETE CASCADE
+);
+CREATE INDEX idx_story_item_people_person ON story_item_people(person_id);
+UPDATE story_items SET reason = 'первое появление'
+WHERE reason GLOB 'первое появление:*';
+
+INSERT INTO dependency_input_revisions(input, revision) VALUES ('search', 0);
+CREATE TRIGGER search_media_insert AFTER INSERT ON media_files
+WHEN NEW.state = 'indexed'
+BEGIN
+    UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='search';
+END;
+CREATE TRIGGER search_media_delete AFTER DELETE ON media_files
+WHEN OLD.state = 'indexed'
+BEGIN
+    UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='search';
+END;
+CREATE TRIGGER search_media_update AFTER UPDATE OF state, rel_path ON media_files
+WHEN (OLD.state = 'indexed' OR NEW.state = 'indexed')
+     AND (OLD.state IS NOT NEW.state OR OLD.rel_path IS NOT NEW.rel_path)
+BEGIN
+    UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='search';
+END;
+"""
+for _operation in ("INSERT", "UPDATE", "DELETE"):
+    STORY_PEOPLE_AND_SEARCH_REVISIONS += (
+        f"CREATE TRIGGER search_events_{_operation.lower()} AFTER {_operation} ON events "
+        "BEGIN UPDATE dependency_input_revisions SET revision=revision+1 "
+        "WHERE input='search'; END;\n")
+
+
+_EFFECTIVE_DATE = """
+COALESCE((SELECT effective_at FROM media_dates WHERE media_id=media_files.id),
+         (SELECT datetime_original FROM media_metadata WHERE media_id=media_files.id))
+"""
+_EFFECTIVE_SCORE = """
+COALESCE((SELECT score FROM quality_face_results WHERE media_id=media_files.id),
+         (SELECT score FROM quality_results WHERE media_id=media_files.id))
+"""
+WEB_LIVE_MEDIA = f"""
+ALTER TABLE media_files ADD COLUMN effective_at TEXT;
+ALTER TABLE media_files ADD COLUMN effective_score REAL;
+ALTER TABLE media_files ADD COLUMN rel_dir_key TEXT GENERATED ALWAYS AS
+  (rtrim(rel_path_key, replace(rel_path_key, char(92), ''))) VIRTUAL;
+UPDATE media_files SET effective_at={_EFFECTIVE_DATE}, effective_score={_EFFECTIVE_SCORE};
+CREATE INDEX idx_media_indexed_date ON media_files(effective_at, id) WHERE state='indexed';
+CREATE INDEX idx_media_indexed_dir ON media_files(rel_dir_key, effective_at, id)
+  WHERE state='indexed';
+CREATE INDEX idx_media_indexed_score ON media_files
+  ((effective_score IS NULL), effective_score, id) WHERE state='indexed';
+CREATE INDEX idx_media_indexed_blur ON media_files(effective_score, id)
+  WHERE state='indexed' AND effective_score IS NOT NULL;
+DROP INDEX idx_series_members_media;
+CREATE INDEX idx_series_members_media ON series_members(media_id, series_id);
+CREATE INDEX idx_geo_candidates_group_key ON geo_candidates(group_key, status);
+INSERT INTO dependency_input_revisions(input) VALUES ('ui-summary'), ('ui-geo');
+"""
+for _table, _field, _value_field, _expression in (
+    ("media_metadata", "effective_at", "datetime_original", _EFFECTIVE_DATE),
+    ("media_dates", "effective_at", "effective_at", _EFFECTIVE_DATE),
+    ("quality_results", "effective_score", "score", _EFFECTIVE_SCORE),
+    ("quality_face_results", "effective_score", "score", _EFFECTIVE_SCORE),
+):
+    for _suffix, _operation, _record in (
+        ("insert", "INSERT", "NEW"), ("delete", "DELETE", "OLD"),
+        ("update", f"UPDATE OF {_value_field}, media_id", "NEW"),
+    ):
+        _ids = ("OLD.media_id, NEW.media_id" if _suffix == "update"
+                else f"{_record}.media_id")
+        WEB_LIVE_MEDIA += (
+            f"CREATE TRIGGER web_live_{_table}_{_suffix} AFTER {_operation} ON {_table} "
+            f"BEGIN UPDATE media_files SET {_field}={_expression} WHERE id IN ({_ids}); END;\n")
+for _table in ("media_derivatives", "series", "duplicate_groups", "face_suggestions",
+               "file_errors", "audit_log", "geo_points", "places", "place_memberships",
+               "geo_candidates"):
+    _revision_keys = ("'ui-summary','ui-geo'" if _table.startswith("geo_")
+                      or _table in ("places", "place_memberships") else "'ui-summary'")
+    for _operation in ("INSERT", "UPDATE", "DELETE"):
+        WEB_LIVE_MEDIA += (
+            f"CREATE TRIGGER web_revision_{_table}_{_operation.lower()} "
+            f"AFTER {_operation} ON {_table} BEGIN "
+            "UPDATE dependency_input_revisions SET revision=revision+1 "
+            f"WHERE input IN ({_revision_keys}); END;\n")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "core", CORE),
     Migration(2, "media-index", MEDIA),
@@ -1741,5 +1834,123 @@ MIGRATIONS: tuple[Migration, ...] = (
               SELECT 1 FROM exif_write_items i
               WHERE i.batch_id = exif_write_batches.batch_id AND i.status = 'mismatched'
           );
+    """),
+    Migration(43, "significance-orphan-confirmations", """
+        DROP VIEW media_significance;
+        CREATE INDEX idx_face_assignments_orphan_media ON face_assignments(media_id)
+            WHERE face_id IS NULL AND status = 'confirmed';
+        CREATE VIEW media_significance AS
+        SELECT media_id, faces, circle_faces + orphan_circle AS circle_faces,
+               decided_faces, circle_suggested,
+               CASE WHEN circle_faces + orphan_circle > 0 THEN 'has-circle'
+                    WHEN faces = 0 THEN 'no-faces'
+                    WHEN decided_faces = faces THEN 'no-circle'
+                    ELSE 'undecided'
+               END AS verdict
+        FROM (
+            SELECT f.id AS media_id, COUNT(DISTINCT d.id) AS faces,
+                   COUNT(DISTINCT CASE WHEN a.status = 'confirmed' AND p.inner_circle = 1
+                                       THEN d.id END) AS circle_faces,
+                   COUNT(DISTINCT CASE WHEN a.id IS NOT NULL THEN d.id END) AS decided_faces,
+                   COUNT(DISTINCT CASE WHEN a.id IS NULL AND sp.inner_circle = 1
+                                       THEN d.id END) AS circle_suggested,
+                   (SELECT COUNT(*) FROM face_assignments orphan
+                    JOIN people op ON op.id = orphan.person_id
+                    WHERE orphan.media_id = f.id AND orphan.face_id IS NULL
+                      AND orphan.status = 'confirmed' AND op.inner_circle = 1) AS orphan_circle
+            FROM media_files f
+            LEFT JOIN face_detections d ON d.media_id = f.id
+            LEFT JOIN face_assignments a ON a.face_id = d.id
+                  AND a.status IN ('confirmed', 'not-in-directory')
+            LEFT JOIN people p ON p.id = a.person_id
+            LEFT JOIN face_suggestions s ON s.face_id = d.id AND s.zone IN ('suggested', 'batch')
+            LEFT JOIN people sp ON sp.id = s.person_id
+            WHERE f.state = 'indexed'
+            GROUP BY f.id
+        );
+    """),
+    Migration(44, "story-people-and-search-revisions", STORY_PEOPLE_AND_SEARCH_REVISIONS),
+    Migration(45, "catalog-content-revisions", """
+        DROP TRIGGER dependency_media_files_update;
+        CREATE TRIGGER dependency_media_files_dates_update
+        AFTER UPDATE OF id, rel_path, state ON media_files
+        WHEN OLD.id IS NOT NEW.id OR OLD.rel_path IS NOT NEW.rel_path
+            OR OLD.state IS NOT NEW.state
+        BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='dates';
+        END;
+        CREATE TRIGGER dependency_media_files_phash_update
+        AFTER UPDATE OF id, phash, phash_algo, content_hash, size ON media_files
+        WHEN OLD.id IS NOT NEW.id OR OLD.phash IS NOT NEW.phash
+            OR OLD.phash_algo IS NOT NEW.phash_algo OR OLD.content_hash IS NOT NEW.content_hash
+            OR OLD.size IS NOT NEW.size
+        BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='phash';
+        END;
+        CREATE TRIGGER dependency_media_files_quality_update
+        AFTER UPDATE OF id ON media_files WHEN OLD.id IS NOT NEW.id
+        BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='quality';
+        END;
+    """),
+    Migration(46, "indexed-effective-media", WEB_LIVE_MEDIA),
+    Migration(47, "geo-points-rtree", """
+        CREATE VIRTUAL TABLE geo_points_rtree USING rtree(
+            media_id, min_lat, max_lat, min_lon, max_lon
+        );
+        INSERT INTO geo_points_rtree
+            SELECT media_id, latitude, latitude, longitude, longitude FROM geo_points;
+        CREATE TRIGGER geo_points_rtree_insert AFTER INSERT ON geo_points BEGIN
+            INSERT INTO geo_points_rtree VALUES
+                (new.media_id, new.latitude, new.latitude, new.longitude, new.longitude);
+        END;
+        CREATE TRIGGER geo_points_rtree_delete AFTER DELETE ON geo_points BEGIN
+            DELETE FROM geo_points_rtree WHERE media_id=old.media_id;
+        END;
+        CREATE TRIGGER geo_points_rtree_update
+        AFTER UPDATE OF media_id, latitude, longitude ON geo_points BEGIN
+            DELETE FROM geo_points_rtree WHERE media_id=old.media_id;
+            INSERT INTO geo_points_rtree VALUES
+                (new.media_id, new.latitude, new.latitude, new.longitude, new.longitude);
+        END;
+    """),
+    Migration(48, "active-face-candidate-indexes", """
+        CREATE INDEX idx_face_suggestions_contested ON face_suggestions(margin, face_id)
+            WHERE person_id IS NOT NULL AND runner_up_id IS NOT NULL;
+        CREATE INDEX idx_face_clusters_mixed ON face_clusters(size DESC, id)
+            WHERE people_inside > 1;
+    """),
+    Migration(49, "track-outliers", """
+        ALTER TABLE track_points ADD COLUMN outlier INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX idx_track_points_kinematics ON track_points(track_source_id, ts_utc, id);
+    """),
+    Migration(50, "quality-peer-diagnostics", """
+        ALTER TABLE quality_results ADD COLUMN peer_score REAL;
+        ALTER TABLE quality_results ADD COLUMN clipped_fraction REAL;
+        ALTER TABLE quality_results ADD COLUMN gradient_anisotropy REAL;
+    """),
+    Migration(51, "face-age-context", """
+        ALTER TABLE face_suggestions ADD COLUMN interval_match INTEGER NOT NULL DEFAULT 0;
+        INSERT INTO dependency_input_revisions (input) VALUES ('face-ages'), ('series-membership');
+        CREATE TRIGGER dependency_face_ages_insert AFTER INSERT ON face_attributes BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='face-ages';
+        END;
+        CREATE TRIGGER dependency_face_ages_update AFTER UPDATE OF face_id, age ON face_attributes
+        WHEN OLD.face_id IS NOT NEW.face_id OR OLD.age IS NOT NEW.age BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='face-ages';
+        END;
+        CREATE TRIGGER dependency_face_ages_delete AFTER DELETE ON face_attributes BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='face-ages';
+        END;
+        CREATE TRIGGER dependency_series_members_insert AFTER INSERT ON series_members BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='series-membership';
+        END;
+        CREATE TRIGGER dependency_series_members_update AFTER UPDATE OF series_id, media_id ON series_members
+        WHEN OLD.series_id IS NOT NEW.series_id OR OLD.media_id IS NOT NEW.media_id BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='series-membership';
+        END;
+        CREATE TRIGGER dependency_series_members_delete AFTER DELETE ON series_members BEGIN
+            UPDATE dependency_input_revisions SET revision=revision+1 WHERE input='series-membership';
+        END;
     """),
 )

@@ -16,43 +16,71 @@ from ..review import ACTIVE_OVERRIDES_FOR_MEDIA
 
 SOURCE = ("FROM media_files f "
           "LEFT JOIN media_metadata mm ON mm.media_id = f.id "
-          "JOIN media_effective_dates ed ON ed.media_id = f.id "
           "LEFT JOIN media_derivatives md ON md.media_id = f.id "
           "WHERE f.state = 'indexed'")
 
-# Каноническая действующая дата — представление `media_effective_dates`
-# (миграция 013). Собственная формула здесь означала бы, что интерфейс и этапы
-# обработки считают дату по-разному.
-EFFECTIVE = "ed.effective_at"
+# Триггеры индекса поддерживают те же значения, что и исходные таблицы.
+EFFECTIVE = "f.effective_at"
 
 # Действующая оценка резкости: уточнение по лицам (этап 4в), а где его нет —
 # оценка кадра целиком (4a). Кадр без лиц уточнять нечем, и это не пробел.
-SHARPNESS = "COALESCE(qf.score, q.score)"
+SHARPNESS = "f.effective_score"
 
 QUALITY_JOIN = ("LEFT JOIN quality_results q ON q.media_id = f.id "
                 "LEFT JOIN quality_face_results qf ON qf.media_id = f.id ")
 
 BRIEF = ("SELECT f.id, f.rel_path, md.cache_key, " + EFFECTIVE + " AS taken_at, "
          "mm.width, mm.height, " + SHARPNESS + " AS score, "
-         "(SELECT s.id FROM series_members sm JOIN series s ON s.id = sm.series_id "
-         " WHERE sm.media_id = f.id) AS series_id, "
-         "(SELECT s.member_count FROM series_members sm JOIN series s "
-         " ON s.id = sm.series_id WHERE sm.media_id = f.id) AS series_size, "
-         "(SELECT s.best_media_id FROM series_members sm JOIN series s "
-         " ON s.id = sm.series_id WHERE sm.media_id = f.id) AS series_best "
-         + SOURCE.replace("WHERE f.state", QUALITY_JOIN + "WHERE f.state"))
+         "sr.id AS series_id, sr.member_count AS series_size, "
+         "sr.best_media_id AS series_best "
+         + SOURCE.replace("WHERE f.state",
+                          "LEFT JOIN series sr ON sr.id = (SELECT sm.series_id "
+                          "FROM series_members sm WHERE sm.media_id = f.id "
+                          "ORDER BY sm.series_id LIMIT 1) WHERE f.state"))
+
+
+def _indexed_brief(index: str) -> str:
+    # Без статистики SQLite иногда предпочитает индекс по состоянию и
+    # сортирует весь индексированный архив перед применением LIMIT.
+    return BRIEF.replace("FROM media_files f ", f"FROM media_files f INDEXED BY {index} ", 1)
 
 SORT_TIME = "time"
 SORT_BLUR = "blur"
 
 
-def order_by(sort: str) -> str:
+def order_by(sort: str, *, reverse: bool = False) -> str:
     """Порядок выдачи. «Самые размытые сверху» — это возрастание score."""
+    direction = " DESC" if reverse else ""
     if sort == SORT_BLUR:
         # NULL — это «не анализировали», и такие кадры не должны возглавлять
         # список размытых: они уходят в конец.
-        return (f"ORDER BY {SHARPNESS} IS NULL, {SHARPNESS}, f.id")
-    return f"ORDER BY {EFFECTIVE}, f.id"
+        return (f"ORDER BY {SHARPNESS} IS NULL{direction}, {SHARPNESS}{direction}, "
+                f"f.id{direction}")
+    return f"ORDER BY {EFFECTIVE}{direction}, f.id{direction}"
+
+
+def _cursor_condition(column, row_id, cursor, *, reverse=False, descending=False,
+                      nulls_last=False) -> tuple[str, list]:
+    if cursor is None:
+        return "", []
+    value, key = cursor
+    order_id = "<" if reverse else ">"
+    order_value = "<" if reverse != descending else ">"
+    if value is None:
+        window = f"({column} IS NULL AND {row_id} {order_id} ?)"
+        if reverse == nulls_last:
+            window += f" OR {column} IS NOT NULL"
+        return f" AND ({window}) ", [key]
+    if order_id == order_value:
+        window = f"({column}, {row_id}) {order_id} (?, ?)"
+        args = [value, key]
+    else:
+        window = (f"{column} {order_value} ? OR "
+                  f"({column} = ? AND {row_id} {order_id} ?)")
+        args = [value, value, key]
+    if reverse != nulls_last:
+        window += f" OR {column} IS NULL"
+    return f" AND ({window}) ", args
 
 
 def collapse_series(items: list[dict], *, sort: str = SORT_TIME) -> list[dict]:
@@ -92,21 +120,30 @@ def years(conn) -> list[dict]:
         f"AND {EFFECTIVE} IS NOT NULL GROUP BY year ORDER BY year")]
 
 
+def cameras(conn) -> list[str]:
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT mm.camera_model FROM media_metadata mm "
+        "JOIN media_files f ON f.id = mm.media_id AND f.state = 'indexed' "
+        "WHERE mm.camera_model IS NOT NULL AND mm.camera_model <> '' ORDER BY mm.camera_model")]
+
+
+def _date_range(prefix: str) -> tuple[str, str]:
+    # Тильда сортируется после всех символов продолжения ISO-даты.
+    return prefix, prefix + "~"
+
+
 def months(conn, year: str) -> list[dict]:
     return [dict(row) for row in conn.execute(
         f"SELECT substr({EFFECTIVE}, 6, 2) AS month, COUNT(*) AS files {SOURCE} "
-        f"AND substr({EFFECTIVE}, 1, 4) = ? GROUP BY month ORDER BY month", (year,))]
+        f"AND {EFFECTIVE} >= ? AND {EFFECTIVE} < ? GROUP BY month ORDER BY month",
+        _date_range(year))]
 
 
 def days(conn, year: str, month: str | None = None) -> list[dict]:
-    condition = f"AND substr({EFFECTIVE}, 1, 4) = ?"
-    params: list = [year]
-    if month:
-        condition += f" AND substr({EFFECTIVE}, 6, 2) = ?"
-        params.append(month)
+    params = _date_range(f"{year}-{month}" if month else year)
     return [dict(row) for row in conn.execute(
         f"SELECT substr({EFFECTIVE}, 1, 10) AS day, COUNT(*) AS files {SOURCE} "
-        f"{condition} GROUP BY day ORDER BY day", params)]
+        f"AND {EFFECTIVE} >= ? AND {EFFECTIVE} < ? GROUP BY day ORDER BY day", params)]
 
 
 def undated(conn) -> int:
@@ -116,9 +153,10 @@ def undated(conn) -> int:
 
 def media_of_day(conn, day: str, *, limit: int = 500,
                  sort: str = SORT_TIME) -> list[dict]:
+    query = _indexed_brief("idx_media_indexed_date")
     return [dict(row) for row in conn.execute(
-        f"{BRIEF} AND substr({EFFECTIVE}, 1, 10) = ? {order_by(sort)} LIMIT ?",
-        (day, limit))]
+        f"{query} AND {EFFECTIVE} >= ? AND {EFFECTIVE} < ? {order_by(sort)} LIMIT ?",
+        (*_date_range(day), limit))]
 
 
 def day_files(conn, day: str) -> int:
@@ -130,7 +168,8 @@ def day_files(conn, day: str) -> int:
     (FINDINGS, 2026-10-25).
     """
     return conn.execute(f"SELECT COUNT(*) AS n {SOURCE} "
-                        f"AND substr({EFFECTIVE}, 1, 10) = ?", (day,)).fetchone()["n"]
+                        f"AND {EFFECTIVE} >= ? AND {EFFECTIVE} < ?",
+                        _date_range(day)).fetchone()["n"]
 
 
 def media_by_ids(conn, ids: list[int]) -> list[dict]:
@@ -164,10 +203,11 @@ SAMPLE_WITH_THUMBNAIL = "MIN(CASE WHEN md.media_id IS NOT NULL THEN f.id END)"
 def events(conn, *, limit: int = 500, offset: int = 0) -> list[dict]:
     rel_dir = _rel_dir_expression()
     return [dict(row) for row in conn.execute(
-        f"SELECT rtrim({rel_dir}, '\\') AS rel_dir, COUNT(*) AS files, "
+        f"SELECT MIN(rtrim({rel_dir}, '\\')) AS rel_dir, COUNT(*) AS files, "
         f"MIN({EFFECTIVE}) AS first_at, MAX({EFFECTIVE}) AS last_at, "
         f"{SAMPLE_WITH_THUMBNAIL} AS sample_id "
-        f"{SOURCE} GROUP BY {rel_dir} ORDER BY first_at, rel_dir LIMIT ? OFFSET ?",
+        f"{SOURCE} GROUP BY f.rel_dir_key "
+        "ORDER BY first_at, rel_dir LIMIT ? OFFSET ?",
         (limit, offset))]
 
 
@@ -188,9 +228,17 @@ def event_names(conn, keys: list[str]) -> dict[str, str]:
 
 def media_of_event(conn, key: str, *, limit: int = 500,
                    sort: str = SORT_TIME) -> list[dict]:
+    condition, params = _folder_window(key)
+    query = _indexed_brief("idx_media_indexed_dir") if key else BRIEF
     return [dict(row) for row in conn.execute(
-        f"{BRIEF} AND substr(f.rel_path_key, 1, ?) = ? {order_by(sort)} LIMIT ?",
-        (len(key), key, limit))]
+        f"{query} AND {condition} {order_by(sort)} LIMIT ?", (*params, limit))]
+
+
+def _folder_window(key: str) -> tuple[str, list[str]]:
+    if not key:
+        return "1", []
+    # Ключ заканчивается обратным слэшем, а ']' — его следующий символ.
+    return "f.rel_dir_key >= ? AND f.rel_dir_key < ?", [key, key[:-1] + "]"]
 
 
 def event_stats(conn, key: str) -> dict:
@@ -202,13 +250,14 @@ def event_stats(conn, key: str) -> dict:
     (решение владельца 2026-10-04: показывать оба). `own_files` — файлы, у
     которых после префикса папки разделителей больше нет.
     """
+    condition, params = _folder_window(key)
     row = conn.execute(
         f"SELECT COUNT(*) AS files, "
-        f"SUM(CASE WHEN instr(substr(f.rel_path_key, ?), '\\') = 0 "
+        f"SUM(CASE WHEN f.rel_dir_key = ? "
         f"    THEN 1 ELSE 0 END) AS own_files, "
         f"MIN({EFFECTIVE}) AS first_at, "
-        f"MAX({EFFECTIVE}) AS last_at {SOURCE} AND substr(f.rel_path_key, 1, ?) = ?",
-        (len(key) + 1, len(key), key)).fetchone()
+        f"MAX({EFFECTIVE}) AS last_at {SOURCE} AND {condition}",
+        (key, *params)).fetchone()
     return dict(row)
 
 
@@ -230,11 +279,39 @@ def card(conn, media_id: int) -> dict | None:
         "dt.source AS date_source "
         "FROM media_files f "
         "LEFT JOIN media_metadata mm ON mm.media_id = f.id "
-        "LEFT JOIN media_effective_dates ed ON ed.media_id = f.id "
         "LEFT JOIN media_dates dt ON dt.media_id = f.id "
         "LEFT JOIN media_derivatives md ON md.media_id = f.id "
         "WHERE f.id = ?", (media_id,)).fetchone()
     return dict(row) if row else None
+
+
+def neighbours(conn, frame: dict, *, day: str | None = None,
+               place_id: int | None = None, person_id: int | None = None,
+               folder: str | None = None) -> tuple[dict | None, dict | None]:
+    filters, params = _gallery_filters(person_id=person_id)
+    if day:
+        filters.append(f"{EFFECTIVE} >= ? AND {EFFECTIVE} < ?")
+        params.extend(_date_range(day))
+    if place_id:
+        filters.append("EXISTS (SELECT 1 FROM place_memberships m "
+                       "WHERE m.media_id = f.id AND m.place_id = ? AND m.status='confirmed')")
+        params.append(place_id)
+    if folder:
+        condition, values = _folder_window(folder)
+        filters.append(condition)
+        params.extend(values)
+    where = "".join(f" AND {condition}" for condition in filters)
+    cursor = (frame["effective_at"], frame["id"])
+    result = []
+    for reverse in (True, False):
+        window, values = _cursor_condition(EFFECTIVE, "f.id", cursor, reverse=reverse)
+        row = conn.execute(
+            "SELECT f.id, md.cache_key, md.preview_state FROM media_files f "
+            "LEFT JOIN media_derivatives md ON md.media_id=f.id WHERE f.state='indexed'"
+            f"{where}{window} {order_by(SORT_TIME, reverse=reverse)} LIMIT 1",
+            (*params, *values)).fetchone()
+        result.append(dict(row) if row else None)
+    return tuple(result)
 
 
 def location_of(conn, media_id: int) -> dict | None:
@@ -329,7 +406,6 @@ def duplicate_group_members(conn, group_id: int) -> list[dict]:
         "md.cache_key, " + EFFECTIVE + " AS taken_at, " + SHARPNESS + " AS score "
         "FROM duplicate_members m "
         "JOIN media_files f ON f.id = m.media_id "
-        "JOIN media_effective_dates ed ON ed.media_id = f.id "
         "LEFT JOIN media_derivatives md ON md.media_id = f.id "
         + QUALITY_JOIN +
         "WHERE m.group_id = ? ORDER BY f.state, f.id", (group_id,))]
@@ -383,8 +459,7 @@ def quality_of(conn, media_id: int) -> dict | None:
 
 FACE_SOURCE = (
     "FROM face_detections d "
-    "JOIN media_files f ON f.id = d.media_id "
-    "JOIN media_effective_dates ed ON ed.media_id = d.media_id "
+    "JOIN media_files f ON f.id = d.media_id AND f.state = 'indexed' "
     "LEFT JOIN face_suggestions s ON s.face_id = d.id "
     # Ключ миниатюры кадра — запасная картинка для лица, у которого вырезки уже
     # нет: после подтверждения она удаляется намеренно, и сетка подтверждённых
@@ -418,8 +493,7 @@ def prototypes_of(conn, person_id: int) -> list[dict]:
 def coverage_gaps_of(conn, person_id: int) -> list[tuple[int, int]]:
     from ..faces import suggest  # noqa: PLC0415
 
-    return [item["interval"] for item in suggest.coverage_gaps(conn)
-            if item["person_id"] == person_id]
+    return [item["interval"] for item in suggest.coverage_gaps(conn, person_id=person_id)]
 
 
 def person_confirmed(conn, person_id: int, *, limit: int = 120) -> list[dict]:
@@ -457,7 +531,6 @@ def person_years(conn, person_id: int) -> list[dict]:
         f"SELECT substr({EFFECTIVE}, 1, 4) AS year, "
         "COUNT(DISTINCT f.id) AS files "
         "FROM media_files f "
-        "JOIN media_effective_dates ed ON ed.media_id = f.id "
         "JOIN face_assignments a ON a.media_id = f.id "
         "WHERE f.state = 'indexed' AND a.person_id = ? "
         "AND a.status = 'confirmed' "
@@ -489,8 +562,8 @@ UNRESOLVED = ("(s.zone IS NULL OR s.zone = 'unknown' OR EXISTS "
               "AND (fd.until_at IS NULL OR fd.until_at > photoorg_now())) ")
 
 
-def unresolved_faces(conn, *, quality_bin: str | None = None,
-                     limit: int = 120) -> list[dict]:
+def unresolved_faces(conn, *, quality_bin: str | None = None, limit: int = 120,
+                     offset: int = 0, cursor=None, reverse: bool = False) -> list[dict]:
     """Очередь лиц, о которых уверенно сказать нечего.
 
     Сюда попадают и лица нижнего бина качества: их нельзя подтверждать пакетно
@@ -501,9 +574,12 @@ def unresolved_faces(conn, *, quality_bin: str | None = None,
     if quality_bin:
         condition += "AND d.quality_bin = ? "
         params.append(quality_bin)
-    params.append(limit)
+    window, values = _cursor_condition("d.quality", "d.id", cursor, reverse=reverse,
+                                       descending=True, nulls_last=True)
+    order = "d.quality ASC, d.id DESC" if reverse else "d.quality DESC, d.id"
     rows = [dict(row) for row in conn.execute(
-        FACE_BRIEF + condition + "ORDER BY d.quality DESC, d.id LIMIT ?", params)]
+        FACE_BRIEF + condition + window + f"ORDER BY {order} LIMIT ? OFFSET ?",
+        (*params, *values, limit, offset))]
     return _with_hints(conn, rows)
 
 
@@ -625,20 +701,20 @@ def year_of(taken_at: str | None) -> int | None:
 
 def faces_of_media(conn, media_id: int) -> list[dict]:
     """Лица кадра вместе с тем, что о них известно и что предполагается."""
-    return [dict(row) for row in conn.execute(
+    rows = [dict(row) for row in conn.execute(
         "SELECT d.id AS face_id, d.media_id, d.analysis_run_id, "
         "d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h, "
         "d.crop_key, d.quality_bin, d.quality, d.det_score, "
-        "s.person_id AS suggested_id, s.similarity, s.margin, s.zone, "
+        "s.person_id AS suggested_id, s.similarity, s.margin, s.zone, s.interval_match, "
         "a.person_id AS confirmed_id, a.status, a.source, "
-        "pc.name AS confirmed_name, ps.name AS suggested_name "
+        "pc.name AS confirmed_name "
         "FROM face_detections d "
         "LEFT JOIN face_suggestions s ON s.face_id = d.id "
         "LEFT JOIN face_assignments a ON a.face_id = d.id "
         "     AND a.status IN ('confirmed', 'not-in-directory') "
         "LEFT JOIN people pc ON pc.id = a.person_id "
-        "LEFT JOIN people ps ON ps.id = s.person_id "
         "WHERE d.media_id = ? ORDER BY d.ordinal", (media_id,))]
+    return _with_hints(conn, rows)
 
 
 # --- кластеры лиц (этап 1b) -------------------------------------------------
@@ -700,8 +776,7 @@ def cluster_faces(conn, cluster_id: int, *, limit: int = 200,
         "a.status AS decision, a.person_id AS decided_id, p.name AS decided_name "
         "FROM face_cluster_members m "
         "JOIN face_detections d ON d.id = m.face_id "
-        "JOIN media_files f ON f.id = d.media_id "
-        "JOIN media_effective_dates ed ON ed.media_id = d.media_id "
+        "JOIN media_files f ON f.id = d.media_id AND f.state = 'indexed' "
         "LEFT JOIN media_derivatives md ON md.media_id = d.media_id "
         "LEFT JOIN face_assignments a ON a.face_id = d.id "
         "     AND a.status IN ('confirmed', 'not-in-directory') "
@@ -843,10 +918,32 @@ GALLERY_COUNT_MAX = 10_000
 #: Состояния значимости кадра (этап 5). Список повторён строками, а не взят
 #: импортом из `significance`: `queries` не знает ни про один модуль обработки,
 #: и заводить первую зависимость ради четырёх слов не стоит.
-FILTER_SIGNIFICANCE = ("has-circle", "no-circle", "undecided", "no-faces")
+_HAS_CIRCLE = """(
+    EXISTS (SELECT 1 FROM face_detections d
+            JOIN face_assignments a ON a.face_id = d.id AND a.status = 'confirmed'
+            JOIN people p ON p.id = a.person_id AND p.inner_circle = 1
+            WHERE d.media_id = f.id)
+    OR EXISTS (SELECT 1 FROM face_assignments a
+               JOIN people p ON p.id = a.person_id AND p.inner_circle = 1
+               WHERE a.media_id = f.id AND a.face_id IS NULL AND a.status = 'confirmed')
+)"""
+_HAS_FACES = "EXISTS (SELECT 1 FROM face_detections d WHERE d.media_id = f.id)"
+_UNDECIDED = """
+EXISTS (SELECT 1 FROM face_detections d WHERE d.media_id = f.id
+        AND NOT EXISTS (SELECT 1 FROM face_assignments a WHERE a.face_id = d.id
+                   AND a.status IN ('confirmed', 'not-in-directory')))
+"""
+FILTER_SIGNIFICANCE = {
+    "has-circle": _HAS_CIRCLE,
+    "no-circle": f"NOT {_HAS_CIRCLE} AND {_HAS_FACES} AND NOT {_UNDECIDED}",
+    "undecided": f"NOT {_HAS_CIRCLE} AND {_UNDECIDED}",
+    "no-faces": f"NOT {_HAS_CIRCLE} AND NOT {_HAS_FACES}",
+}
 
 
-def _gallery_filters(*, year: str | None = None, person_id: int | None = None,
+def _gallery_filters(*, year: str | None = None, month: str | None = None,
+                     camera: str | None = None, person_id: int | None = None,
+                     person_ids: tuple[int, ...] = (),
                      place_id: int | None = None, gps: str | None = None,
                      significance: str | None = None, tag: str | None = None,
                      bbox: tuple[float, float, float, float] | None = None
@@ -861,9 +958,14 @@ def _gallery_filters(*, year: str | None = None, person_id: int | None = None,
             "EXISTS (SELECT 1 FROM media_tags t WHERE t.media_id = f.id "
             "AND t.tag = ?)")
         params.append(tag)
-    if year:
-        conditions.append(f"substr({EFFECTIVE}, 1, 4) = ?")
-        params.append(year)
+    if year == "undated":
+        conditions.append(f"{EFFECTIVE} IS NULL")
+    elif year:
+        conditions.append(f"{EFFECTIVE} >= ? AND {EFFECTIVE} < ?")
+        params.extend(_date_range(f"{year}-{month}" if month else year))
+    if camera:
+        conditions.append("mm.camera_model = ?")
+        params.append(camera)
     if place_id:
         conditions.append("pm.place_id = ?")
         params.append(place_id)
@@ -873,42 +975,43 @@ def _gallery_filters(*, year: str | None = None, person_id: int | None = None,
         # Прямоугольник, выделенный на карте. Смысл ровно тот же, что у карты, и
         # разбор долготы общий: иначе выделение через 180-й меридиан показывало
         # бы на карте точки, а в галерее — пустую страницу.
-        west, south, east, north = bbox
-        condition, window = _longitude_window(west, east)
+        condition, window = _bbox_window(*bbox)
         conditions.append(condition)
-        conditions.append("gp.latitude BETWEEN ? AND ?")
         params += window
-        params += [min(south, north), max(south, north)]
-    if person_id:
+    people = dict.fromkeys((*person_ids, person_id) if person_id else person_ids)
+    for selected in people:
         conditions.append(
             "EXISTS (SELECT 1 FROM face_assignments a WHERE a.media_id = f.id "
             "AND a.person_id = ? AND a.status = 'confirmed')")
-        params.append(person_id)
+        params.append(selected)
     if significance in FILTER_SIGNIFICANCE:
-        # Подзапрос по одному кадру, а не соединение с представлением целиком:
-        # `media_significance` группирует все детекции архива, и как соединение
-        # оно считалось бы полностью даже под `LIMIT 200`.
-        conditions.append(
-            "(SELECT ms.verdict FROM media_significance ms "
-            "WHERE ms.media_id = f.id) = ?")
-        params.append(significance)
+        conditions.append(FILTER_SIGNIFICANCE[significance])
     return conditions, params
 
 
 def gallery(conn, *, sort: str = SORT_TIME, limit: int = 200, offset: int = 0,
-            **filters) -> list[dict]:
+            cursor=None, reverse: bool = False, **filters) -> list[dict]:
     """Галерея по фильтрам. Человек и место передаются идентификаторами.
 
     Именами они не передаются намеренно: имя человека в адресной строке
     оседает в истории браузера и в заголовке `Referer` (раздел «Этап 8» плана).
     """
     conditions, params = _gallery_filters(**filters)
-    query = BRIEF.replace("WHERE f.state", GALLERY_JOINS + "WHERE f.state")
+    if filters.get("bbox"):
+        # У карты есть собственное сужение по пространственному индексу.
+        query = BRIEF
+    else:
+        index = "idx_media_indexed_score" if sort == SORT_BLUR else "idx_media_indexed_date"
+        query = _indexed_brief(index)
+    query = query.replace("WHERE f.state", GALLERY_JOINS + "WHERE f.state")
     if conditions:
         query += " AND " + " AND ".join(conditions)
-    params += [limit, offset]
+    window, values = _cursor_condition(
+        SHARPNESS if sort == SORT_BLUR else EFFECTIVE, "f.id", cursor,
+        reverse=reverse, nulls_last=sort == SORT_BLUR)
     return [dict(row) for row in conn.execute(
-        f"{query} {order_by(sort)} LIMIT ? OFFSET ?", params)]
+        f"{query}{window} {order_by(sort, reverse=reverse)} LIMIT ? OFFSET ?",
+        (*params, *values, limit, offset))]
 
 
 def gallery_count(conn, *, limit: int = GALLERY_COUNT_MAX, **filters) -> dict:
@@ -925,14 +1028,14 @@ def gallery_count(conn, *, limit: int = GALLERY_COUNT_MAX, **filters) -> dict:
     """
     conditions, params = _gallery_filters(**{
         key: value for key, value in filters.items()
-        if key in ("year", "person_id", "place_id", "gps", "significance", "tag",
-                   "bbox")})
+        if key in ("year", "month", "camera", "person_id", "person_ids",
+                   "place_id", "gps", "significance", "tag", "bbox")})
     where = (" AND " + " AND ".join(conditions)) if conditions else ""
     # Подсчёт идёт по подзапросу с LIMIT: без него потолок пришлось бы
     # проверять уже после полного прохода, то есть заплатив ровно за то, от
     # чего он защищает.
     query = ("SELECT COUNT(*) AS n FROM (SELECT 1 FROM media_files f "
-             "JOIN media_effective_dates ed ON ed.media_id = f.id "
+             "LEFT JOIN media_metadata mm ON mm.media_id = f.id "
              + GALLERY_JOINS + "WHERE f.state = 'indexed'" + where
              + " LIMIT ?)")
     total = conn.execute(query, [*params, limit + 1]).fetchone()["n"]
@@ -941,15 +1044,26 @@ def gallery_count(conn, *, limit: int = GALLERY_COUNT_MAX, **filters) -> dict:
 
 # --- очередь резкости -------------------------------------------------------
 
-def blur_queue(conn, *, limit: int = 120, offset: int = 0) -> list[dict]:
+def blur_queue(conn, *, limit: int = 120, offset: int = 0,
+               cursor=None, reverse: bool = False) -> list[dict]:
     """Кадры, начиная с наименее резких.
 
     Свёртка серий здесь не применяется: смысл очереди — увидеть плохие кадры, а
     свёртка показывает у серии только лучший, то есть самый резкий.
     """
+    window, values = _cursor_condition(SHARPNESS, "f.id", cursor, reverse=reverse)
+    direction = " DESC" if reverse else ""
+    query = _indexed_brief("idx_media_indexed_blur")
     return [dict(row) for row in conn.execute(
-        f"{BRIEF} AND {SHARPNESS} IS NOT NULL {order_by(SORT_BLUR)} "
-        "LIMIT ? OFFSET ?", (limit, offset))]
+        f"{query} AND {SHARPNESS} IS NOT NULL{window} "
+        f"ORDER BY {SHARPNESS}{direction}, f.id{direction} LIMIT ? OFFSET ?",
+        (*values, limit, offset))]
+
+
+def blur_count(conn) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM media_files f "
+        f"WHERE f.state = 'indexed' AND {SHARPNESS} IS NOT NULL").fetchone()[0]
 
 
 def series_list(conn, *, limit: int = 100) -> list[dict]:
@@ -1061,8 +1175,30 @@ def _longitude_window(west: float, east: float) -> tuple[str, list]:
     return "(gp.longitude >= ? OR gp.longitude <= ?)", [west, east]
 
 
+def _bbox_window(west: float, south: float, east: float, north: float) -> tuple[str, list]:
+    condition, longitude = _longitude_window(west, east)
+    lower = max(-90.0, min(south, north))
+    upper = min(90.0, max(south, north))
+    scan = "SELECT media_id FROM geo_points_rtree WHERE max_lat >= ? AND min_lat <= ?"
+    if not longitude:
+        candidates, index_params = scan, [lower, upper]
+    elif "BETWEEN" in condition:
+        candidates = scan + " AND max_lon >= ? AND min_lon <= ?"
+        index_params = [lower, upper, *longitude]
+    else:
+        candidates = (scan + " AND max_lon >= ? UNION ALL "
+                      + scan + " AND min_lon <= ?")
+        index_params = [lower, upper, longitude[0], lower, upper, longitude[1]]
+    # R*Tree rounds endpoints outward. Apply the exact predicate to the
+    # original coordinates after the index has preselected the candidates.
+    return (f"(f.id IN ({candidates}) AND gp.latitude BETWEEN ? AND ? AND {condition})",
+            [*index_params, lower, upper, *longitude])
+
+
 def map_points(conn, *, west: float, south: float, east: float, north: float,
                zoom: int, year: str | None = None, person_id: int | None = None,
+               person_ids: tuple[int, ...] = (), month: str | None = None,
+               camera: str | None = None,
                place_id: int | None = None, gps: str | None = None,
                significance: str | None = None, tag: str | None = None,
                limit: int = MAP_MAX_FEATURES) -> dict:
@@ -1074,21 +1210,17 @@ def map_points(conn, *, west: float, south: float, east: float, north: float,
     уже написаны.
     """
     step = map_cell_degrees(zoom)
-    condition, params = _longitude_window(west, east)
-    conditions = [condition, "gp.latitude BETWEEN ? AND ?"]
-    # Широты упорядочиваются так же, как в галерее (`_gallery_filters`): без
-    # этого перевёрнутое окно давало кадры в галерее и пустую карту над той же
-    # областью (FINDINGS, 2026-09-26). Шва у широты нет, и «юг севернее
-    # севера» бывает только перепутанным вводом.
-    params += [max(-90.0, min(south, north)), min(90.0, max(south, north))]
+    condition, params = _bbox_window(west, south, east, north)
+    conditions = [condition]
 
     joins = ""
     if place_id:
         joins += "JOIN place_memberships pm ON pm.media_id = f.id "
-    if year:
-        joins += "JOIN media_effective_dates ed ON ed.media_id = f.id "
+    if camera:
+        joins += "JOIN media_metadata mm ON mm.media_id = f.id "
     selection, selection_params = _gallery_filters(
-        year=year, person_id=person_id, place_id=place_id, gps=gps,
+        year=year, month=month, camera=camera, person_id=person_id, person_ids=person_ids,
+        place_id=place_id, gps=gps,
         significance=significance, tag=tag)
     conditions += selection
     params += selection_params
@@ -1147,8 +1279,12 @@ def error_list(conn, *, category: str | None = None, limit: int = 100) -> list[d
         query + " ORDER BY last_seen_at DESC LIMIT ?", params)]
 
 
-def history(conn, *, limit: int = 200, offset: int = 0) -> list[dict]:
+def history(conn, *, limit: int = 200, offset: int = 0,
+            cursor: int | None = None, reverse: bool = False) -> list[dict]:
     """История ручных решений. Имена подставляются здесь, а не хранятся в журнале."""
+    where = ("WHERE a.id > ? " if reverse else "WHERE a.id < ? ") if cursor is not None else ""
+    order = "ASC" if reverse else "DESC"
+    params = [] if cursor is None else [cursor]
     return [dict(row) for row in conn.execute(
         "SELECT a.id, a.action, a.object_type, a.object_id, a.old_value, a.new_value, "
         "a.author, a.created_at, a.batch_id, pe.name AS person_name, "
@@ -1157,7 +1293,7 @@ def history(conn, *, limit: int = 200, offset: int = 0) -> list[dict]:
         "LEFT JOIN people pe ON a.object_type = 'person' AND pe.id = a.object_id "
         "LEFT JOIN places pl ON a.object_type = 'place' AND pl.id = a.object_id "
         "LEFT JOIN media_files f ON a.object_type = 'media' AND f.id = a.object_id "
-        "ORDER BY a.id DESC LIMIT ? OFFSET ?", (limit, offset))]
+        f"{where}ORDER BY a.id {order} LIMIT ? OFFSET ?", (*params, limit, offset))]
 
 
 # --- кандидаты координат (этап 7б) ------------------------------------------
@@ -1181,15 +1317,16 @@ def candidate_map(conn, group_key: str, *, status: str | None = None,
     показываются отдельным знаком: между ними координата **вычислена**, а не
     наблюдена, и видеть, насколько далеко они друг от друга, важнее любого числа.
     """
+    status_filter = "" if status is None else " AND c.status = ?"
+    parameters = [group_key] if status is None else [group_key, status]
     frames = [dict(row) for row in conn.execute(
         "SELECT c.media_id, c.latitude, c.longitude, c.uncertainty_m, c.gap_seconds, "
         "c.method, c.before_point_id, c.after_point_id, f.rel_path, "
-        "ed.effective_at AS taken_at "
+        "f.effective_at AS taken_at "
         "FROM geo_candidates c JOIN media_files f ON f.id = c.media_id "
-        "JOIN media_effective_dates ed ON ed.media_id = c.media_id "
-        "WHERE c.group_key = ? AND f.state='indexed' AND (? IS NULL OR c.status=?) "
-        "ORDER BY taken_at, c.media_id LIMIT ? OFFSET ?",
-        (group_key, status, status, limit, offset))]
+        "WHERE c.group_key = ? AND f.state='indexed'" + status_filter
+        + " ORDER BY taken_at, c.media_id LIMIT ? OFFSET ?",
+        (*parameters, limit, offset))]
 
     anchor_ids: dict[int, str] = {}
     for frame in frames:

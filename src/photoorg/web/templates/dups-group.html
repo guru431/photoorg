@@ -54,6 +54,7 @@
      включая CSRF-токен сессии, и он оседал в истории браузера и в журнале
      обращений прокси. Обработчик ничего не меняет и отвечает редиректом на
      обычный GET со списком кадров. #}
+  <input type="hidden" name="group" value="{{ group.id }}">
   <button formaction="{{ prefix }}/compare" formnovalidate>
     Сравнить отмеченные</button>
 </form>

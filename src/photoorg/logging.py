@@ -26,7 +26,9 @@ LOGGER_NAME = "photoorg"
 # допускается удвоенным: в тексте исключения путь приходит через repr, где
 # каждый обратный слэш уже экранирован.
 _SEP = r"\\{1,2}"
-_WINDOWS_PATH = rf"(?:{_SEP}{_SEP}[^\s\\]+{_SEP}[^\s\\]+|[A-Za-z]:){_SEP}[^\s\"'<>|]*"
+_UNC_COMPONENT = r"[^\\\r\n\"'<>|]+"
+_PATH_TAIL = r"[^\r\n\"'<>|]*"
+_WINDOWS_PATH = rf"(?:{_SEP}{_SEP}[^\s\\]+{_SEP}{_UNC_COMPONENT}|[A-Za-z]:{_SEP}){_PATH_TAIL}"
 
 # Путь POSIX. Пока правило состояло из одной буквы диска и UNC, на рабочем
 # контуре (debian с 2026-08-08) фильтр по путям был no-op целиком: ни один
@@ -40,9 +42,8 @@ _WINDOWS_PATH = rf"(?:{_SEP}{_SEP}[^\s\\]+{_SEP}[^\s\\]+|[A-Za-z]:){_SEP}[^\s\"'
 # на конце. Каталог `/media` в список корней не входит по той же причине —
 # `/media/usb/фото.jpg` перехватывается вторым признаком.
 _POSIX_ROOT = r"mnt|home|srv|opt|usr|etc|var|tmp|root|run|proc|sys|boot|dev|lib|s?bin"
-_POSIX_SEG = r"[^\s\"'<>|,;:/]+"
-_POSIX_ROOTED = rf"/(?:{_POSIX_ROOT})(?:/{_POSIX_SEG})+"
-_POSIX_NAMED = rf"(?:/{_POSIX_SEG})+/{_POSIX_SEG}\.[A-Za-z0-9]{{1,8}}"
+_POSIX_ROOTED = rf"/(?:{_POSIX_ROOT})/{_PATH_TAIL}"
+_POSIX_NAMED = r"(?:/[^\r\n\"'<>|,;:/]+)+/[^\r\n\"'<>|,;:/]+\.[A-Za-z0-9]{1,8}"
 
 _PATH_RE = re.compile(rf"{_WINDOWS_PATH}|{_POSIX_ROOTED}|{_POSIX_NAMED}")
 # Одиночная координата в свободном тексте неотличима от числа с дробью.

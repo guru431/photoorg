@@ -216,13 +216,23 @@ def test_series_needs_visual_proximity(analyzed):
                                                                  "burst_2.jpg"}
 
 
-def test_manual_best_survives_a_rebuild(with_series):
+@pytest.mark.parametrize("state", [None, "deleted", "missing"])
+def test_manual_best_survives_a_rebuild(with_series, state):
     series_id = query(with_series, "SELECT id FROM series")[0]["id"]
     worse = media_id_of(with_series, "burst_2.jpg")
 
     conn = db.connect(with_series.storage.database)
     try:
         quality.set_best(conn, series_id, worse)
+        if state:
+            removed = conn.execute(
+                "SELECT id FROM media_files WHERE id NOT IN "
+                "(SELECT media_id FROM series_members)").fetchone()[0]
+            conn.execute("INSERT INTO series_members (series_id, media_id, rank) VALUES (?,?,3)",
+                         (series_id, removed))
+            conn.execute("UPDATE series SET member_count = 3 WHERE id = ?", (series_id,))
+            conn.execute("UPDATE media_files SET state = ? WHERE id = ?",
+                         (state, removed))
         conn.commit()
         quality.build_series(with_series, conn)
     finally:

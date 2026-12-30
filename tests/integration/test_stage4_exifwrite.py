@@ -25,6 +25,7 @@ import json
 import os
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,7 +34,7 @@ from photoorg import cli, db, exifwrite, fileops, locking, review
 from photoorg.config import load, writable_dirs
 from photoorg.web.routes import actions
 
-from ..conftest import Client, link_dir, open_destructive, serve
+from ..conftest import Client, link_dir, open_destructive, run_crash_child, serve
 
 FOLDER = Path("2020") / "Поездка (лето) & дача"
 
@@ -534,6 +535,73 @@ def test_rollback_restores_an_item_whose_write_was_only_partly_verified(
     assert exifwrite.batch_of(conn, result.batch_id)["rolled_back_at"]
 
 
+def test_rollback_reconciles_an_interruption_after_the_tool_wrote_tags(indexed, conn,
+                                                                      monkeypatch):
+    plan = exifwrite.plan(indexed, conn, [media_id_of(conn, "tagged.jpg")],
+                          kind=exifwrite.KIND_TAGS, values={"Artist": "Аня"})
+    result = exifwrite.apply(indexed, conn, plan)
+    original_run = exifwrite._run
+
+    def write_then_interrupt(*args, **kwargs):
+        original_run(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exifwrite, "_run", write_then_interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            exifwrite.rollback(indexed, conn, result.batch_id)
+    [item] = exifwrite.items_of(conn, result.batch_id)
+    assert item["rollback_attempted_at"] and item["rollback_sha256"] is None
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("файл уже откачен; достаточно сверки")
+
+    monkeypatch.setattr(exifwrite, "_run", unexpected_write)
+    assert exifwrite.rollback(indexed, conn, result.batch_id).restored == 1
+    assert exifwrite.batch_of(conn, result.batch_id)["rolled_back_at"]
+
+
+@pytest.mark.chaos
+def test_exif_recovers_after_process_death_in_write_and_rollback(
+        indexed, conn, archive_dir, project_dir):
+    source = archive_dir / FOLDER / "tagged.jpg"
+    media_id = media_id_of(conn, source.name)
+    script = """
+import os
+import sys
+from pathlib import Path
+from photoorg import db, exifwrite, locking
+from photoorg.config import load
+root, step, identifier = sys.argv[1:]
+config = load(Path(root) / 'config.toml', project_root=Path(root))
+run = exifwrite._run
+def interrupted(*args, **kwargs):
+    status, output = run(*args, **kwargs)
+    assert status == 0, output
+    os._exit(79)
+exifwrite._run = interrupted
+with locking.WriterLock(config.storage.lock_file):
+    handle = db.connect(config.storage.database)
+    if step == 'apply':
+        plan = exifwrite.plan(config, handle, [int(identifier)],
+                              kind=exifwrite.KIND_TAGS, values={'Artist': 'fixture'})
+        exifwrite.apply(config, handle, plan)
+    else:
+        exifwrite.rollback(config, handle, identifier)
+"""
+    run_crash_child(script, str(project_dir), "apply", str(media_id))
+    assert exifwrite._tag_value(read_tags(indexed, source, ("Artist",)), "Artist") == "fixture"
+    batch = plan_batch(conn)
+    assert exifwrite.batch_of(conn, batch)["rolled_back_at"] is None
+
+    run_crash_child(script, str(project_dir), "rollback", batch)
+    assert exifwrite._tag_value(read_tags(indexed, source, ("Artist",)), "Artist") is None
+    assert exifwrite.batch_of(conn, batch)["rolled_back_at"] is None
+    assert exifwrite.rollback(indexed, conn, batch).ok
+    assert exifwrite.batch_of(conn, batch)["rolled_back_at"]
+    assert db.integrity(conn) == (True, [])
+
+
 def test_partial_rollback_changes_bytes_and_remains_retryable(indexed, conn,
                                                             monkeypatch):
     media_id = media_id_of(conn, "tagged.jpg")
@@ -741,13 +809,24 @@ def test_file_date_refuses_a_frame_without_a_shooting_date_in_the_file(
 
 # --- предпросмотр в XMP -----------------------------------------------------
 
-def test_sidecar_preview_does_not_touch_the_original(indexed, conn, archive_dir):
+@pytest.mark.parametrize("percent", [False, True])
+def test_sidecar_preview_does_not_touch_the_original(indexed, conn, archive_dir, percent):
     media_id = media_id_of(conn, "tagged.jpg")
     source = archive_dir / FOLDER / "tagged.jpg"
     before_digest, _ = fileops.sha256_of(str(source))
 
     plan = exifwrite.plan(indexed, conn, [media_id], kind=exifwrite.KIND_TAGS,
                           values={"Artist": "Аня"})
+    if percent:
+        directory = source.parent / "100%done"
+        directory.mkdir()
+        renamed = directory / "photo_%f.jpg"
+        source.rename(renamed)
+        source = renamed
+        plan.items[0].path = str(source)
+        plan.items[0].rel_path = f"{FOLDER}\\100%done\\photo_%f.jpg"
+        indexed = replace(indexed, storage=replace(
+            indexed.storage, exports=indexed.storage.exports / "exports%f"))
     target = exifwrite.sidecars(indexed, plan)
 
     sidecars = sorted(target.glob("*.xmp"))

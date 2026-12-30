@@ -20,6 +20,7 @@ def _catalog(path):
     return path
 
 
+@pytest.mark.integration
 def test_copy_rotation_and_preflight_are_scoped_to_the_catalog(tmp_path):
     first = _catalog(tmp_path / "first.sqlite3")
     second = _catalog(tmp_path / "second.sqlite3")
@@ -39,6 +40,7 @@ def test_copy_rotation_and_preflight_are_scoped_to_the_catalog(tmp_path):
     assert other.is_file() and legacy.is_file()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("blocked_part", ["catalog", "people", "status"])
 def test_rotation_resumes_at_every_part_without_losing_latest_copy(
         tmp_path, monkeypatch, blocked_part):
@@ -69,6 +71,7 @@ def test_rotation_resumes_at_every_part_without_losing_latest_copy(
     assert backup.is_known_good(latest)
 
 
+@pytest.mark.integration
 def test_a_failed_sidecar_publication_leaves_only_the_preceding_backup(tmp_path, monkeypatch):
     source = _catalog(tmp_path / "catalog.sqlite3")
     directory_path = tmp_path / "people.sqlite3"
@@ -97,6 +100,7 @@ def test_verify_and_drill_refuse_a_file_without_a_catalog(tmp_path):
     assert blank.is_file()
 
 
+@pytest.mark.integration
 def test_verify_checks_the_published_bytes_and_the_directory(tmp_path):
     source = _catalog(tmp_path / "catalog.sqlite3")
     people = tmp_path / "people.sqlite3"
@@ -184,6 +188,7 @@ def test_workspace_rejects_shared_writable_resources(config, project, monkeypatc
         workspace.validate(space)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("scope", ["all", "deleted"])
 @pytest.mark.parametrize("overlap", ["same", "ancestor", "descendant"])
 def test_derived_cleanup_protects_the_other_trash(config, project, scope, overlap):
@@ -338,6 +343,31 @@ def test_doctor_replaces_the_json_report_atomically(config, monkeypatch, capsys,
 
     assert cli.cmd_doctor(config, args) == cli.EXIT_OK
     assert json.loads(target.read_bytes())[0]["message"] == "Следующий отчёт"
+
+
+def test_doctor_refuses_existing_config_and_new_files_within_archive(
+        config, monkeypatch, archive_dir):
+    monkeypatch.setattr(doctor, "run", lambda _: pytest.fail("diagnosis ran before validation"))
+    outside = config.config_path
+    content = outside.read_bytes()
+    for path in (outside, archive_dir / "forbidden.json"):
+        args = cli.build_parser().parse_args(["doctor", "--json-output", str(path)])
+        assert cli.cmd_doctor(config, args) == cli.EXIT_CONFIG
+    assert outside.read_bytes() == content
+    assert not (archive_dir / "forbidden.json").exists()
+
+
+def test_doctor_redacted_output_retains_technical_values_only(config, monkeypatch, capsys):
+    monkeypatch.setattr(doctor, "run", lambda _: [doctor.Check(
+        "Тест", doctor.OK, "private-host folder with spaces",
+        {"schema": 50, "fstype": "cifs", "host": "private-host",
+         "mount": "/tmp/folder with spaces"})])
+    monkeypatch.setattr(cli, "_store_doctor_snapshot", lambda *_: True)
+    args = cli.build_parser().parse_args(["doctor", "--redacted", "--json"])
+    assert cli.cmd_doctor(config, args) == cli.EXIT_OK
+    report = json.loads(capsys.readouterr().out)
+    assert report[0]["details"] == {"schema": 50, "fstype": "cifs"}
+    assert "private-host" not in report[0]["message"]
 
 
 @pytest.mark.parametrize("answer", [(-1, "PowerShell недоступен"), (0, "")])

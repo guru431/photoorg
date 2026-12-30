@@ -97,6 +97,7 @@
       <a href="{{ prefix }}/faces/cluster/{{ task.cluster_id }}">кластер
         #{{ task.cluster_id }}</a>, {{ task.cluster_size }} лиц
       {%- if task.mixed %} · <span class="pill">смешанный</span>{% endif %}
+      {%- if task.origin == 'bridge' %} · возможная связь между группами{% endif %}
     </p>
     {%- endif %}
 

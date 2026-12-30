@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from photoorg import cli, db, directory, locking, privacy
+from photoorg import cli, db, directory, doctor, locking, privacy
 from photoorg.faces import people
 from photoorg.media import cache, packstore
 
@@ -75,6 +75,7 @@ def test_forget_removes_packed_crop_and_history_from_second_archive(two_archives
     try:
         packed.add_many(cache.KIND_FACE_CROPS, [(key, b"test crop")])
         assert packed.has(cache.KIND_FACE_CROPS, key)
+        container = packed.pack_path(cache.KIND_FACE_CROPS, packed.locate(cache.KIND_FACE_CROPS, key)[0])
     finally:
         cache.forget_store(packed)
         packed.close()
@@ -108,6 +109,7 @@ def test_forget_removes_packed_crop_and_history_from_second_archive(two_archives
     finally:
         cache.forget_store(packed)
         packed.close()
+    assert not container.exists()
     receipt = privacy.latest_receipt(configs[0], person_id)
     assert not privacy.verify_receipt(space, receipt).residue
 
@@ -273,8 +275,7 @@ def test_forget_commits_each_target_and_keeps_counts_without_a_receipt(
         calls.append(settings.archive_id)
         if settings.archive_id == "second":
             raise KeyboardInterrupt
-        result = write(settings, operation)
-        return replace(result, assignments=3, embeddings=5)
+        return write(settings, operation) | {"assignments": 3, "embeddings": 5}
 
     monkeypatch.setattr(cli, "_person_write", interrupted)
     args = SimpleNamespace(id=person_id, purge=True)
@@ -312,14 +313,14 @@ def test_forget_combines_an_old_receipt_and_a_new_completed_target(
     def busy_second(settings, operation):
         if settings.archive_id == "second":
             raise locking.LockBusy(None, settings.storage.lock_file)
-        return replace(write(settings, operation), assignments=3)
+        return write(settings, operation) | {"assignments": 3}
 
     args = SimpleNamespace(id=person_id, purge=True)
     monkeypatch.setattr(cli, "_person_write", busy_second)
     assert cli.cmd_person_forget(configurations[0], args) == cli.EXIT_ERROR
 
     def measured(settings, operation):
-        return replace(write(settings, operation), assignments=2)
+        return write(settings, operation) | {"assignments": 2}
 
     drop = directory.drop_person
 
@@ -379,13 +380,94 @@ def test_new_person_does_not_reuse_an_id_with_a_forget_journal(two_archives):
     try:
         directory.plan_forget(handle, person_id, archive_ids=list(space.ids), replicas=[])
         directory.drop_person(handle, person_id)
-        new_id = directory.add_person(handle, "Другой человек", alias="P02")
+        with pytest.raises(directory.DirectoryError, match="псевдоним"):
+            directory.add_person(handle, "Другой человек", alias="P01")
+        new_id = directory.add_person(handle, "Другой человек")
+        assert directory.person(handle, new_id)["alias"] == "P02"
+        with pytest.raises(directory.DirectoryError, match="псевдоним"):
+            directory.update_person(handle, new_id, alias="P01")
         handle.commit()
         assert new_id > person_id
         assert not directory.forget_state(handle, new_id).targets
         assert directory.forget_state(handle, person_id).targets
     finally:
         handle.close()
+
+
+def test_cli_add_projects_every_initialized_archive_and_records_audit(two_archives):
+    configs, _space, person_id = two_archives
+    args = SimpleNamespace(name="Новый тестовый человек", alias=None, birth_year="1985")
+    assert cli.cmd_person_add(configs[0], args) == cli.EXIT_OK
+    for config in configs:
+        conn = db.connect(config.storage.database, read_only=True)
+        try:
+            assert tuple(conn.execute("SELECT id, birth_year FROM people ORDER BY id DESC "
+                                      "LIMIT 1").fetchone()) == (person_id + 1, 1985)
+            assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action = 'person-add' "
+                                "AND object_id = ?", (person_id + 1,)).fetchone()[0] == 1
+        finally:
+            conn.close()
+
+
+def test_doctor_warns_about_a_lagging_projection(two_archives):
+    configs, space, _person_id = two_archives
+    config = configs[0]
+    assert doctor.check_people_projection(config).status == doctor.OK
+    handle = directory.connect(space.directory)
+    try:
+        with directory.write_transaction(handle):
+            directory.add_person(handle, "Ещё один тестовый человек")
+        check = doctor.check_people_projection(config)
+        assert check.status == doctor.WARN
+        assert check.details == {"pending": 1}
+    finally:
+        handle.close()
+
+
+def test_committed_forget_plan_blocks_projection_before_directory_is_dropped(two_archives):
+    configs, space, person_id = two_archives
+    writer = directory.connect(space.directory)
+    reader = directory.connect(space.directory, read_only=True)
+    archive = db.connect(configs[0].storage.database)
+    try:
+        directory.plan_forget(writer, person_id, archive_ids=list(space.ids), replicas=[])
+        writer.commit()
+        archive.execute("DELETE FROM people WHERE id = ?", (person_id,))
+        directory.project(reader, archive)
+        assert directory.person(writer, person_id) is not None
+        assert people.person(archive, person_id) is None
+    finally:
+        archive.close()
+        reader.close()
+        writer.close()
+
+
+def test_pending_crop_prevents_a_clean_receipt_and_is_retried(two_archives, monkeypatch):
+    configs, space, person_id = two_archives
+    config = configs[0]
+    key = "aa/00000001-test.jpg"
+    crop = cache.face_crops_root(config.storage.cache) / key
+    crop.parent.mkdir(parents=True)
+    crop.write_bytes(b"synthetic face crop")
+    conn = db.connect(config.storage.database)
+    try:
+        cache.enqueue_deletion(conn, cache.KIND_FACE_CROPS, key, reason="confirm")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("cache temporarily unavailable")
+
+    args = SimpleNamespace(id=person_id, purge=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache, "remove", unavailable)
+        assert cli.cmd_person_forget(config, args) == cli.EXIT_ERROR
+    assert crop.exists()
+    assert privacy.person_map(space, person_id).residue >= 1
+    assert cli.cmd_person_forget(config, args) == cli.EXIT_OK
+    assert not crop.exists()
+    assert privacy.person_map(space, person_id).residue == 0
 
 
 def test_matrix_failure_keeps_archive_data_retryable(two_archives, monkeypatch):

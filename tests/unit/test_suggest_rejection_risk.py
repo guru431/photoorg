@@ -46,8 +46,8 @@ def rejected_face(path):
 def matcher_for(person_id, *, high):
     """Сходство 0.56 и два голоса: в зоне пакета при умолчании 0.52, вне её при 0.60."""
     return SimpleNamespace(
-        scores=lambda vectors: (np.array([[0.56, 0.0]], dtype=np.float32),
-                                np.array([[2, 0]], dtype=np.int32)),
+        scores_of=lambda rows, vectors: (np.array([[0.56, 0.0]], dtype=np.float32),
+                                        np.array([[2, 0]], dtype=np.int32)),
         index={person_id: 0, person_id + 1: 1}, deltas={},
         thresholds=SimpleNamespace(similarity_high=high,
                                    margin_min=identity.MARGIN_MIN))

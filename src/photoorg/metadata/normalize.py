@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 # Источники даты в порядке доверия (раздел 9.3 плана).
 SOURCE_EXIF = "exif"
@@ -89,6 +89,16 @@ class Normalized:
     gps_longitude: float | None = None
     gps_altitude: float | None = None
     errors: list[str] = field(default_factory=list)
+
+
+def mtime_to_iso(mtime_ns: int) -> str | None:
+    """Canonical UTC time of a file, including negative NTFS timestamps."""
+    try:
+        moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(
+            seconds=mtime_ns // 1_000_000_000)
+    except OverflowError:
+        return None
+    return moment.isoformat(timespec="seconds")
 
 
 def parse_exif_datetime(value) -> str | None:

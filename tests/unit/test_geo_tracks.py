@@ -17,6 +17,19 @@ import pytest
 from photoorg import db
 from photoorg.geo import tracks
 
+
+def test_kinematic_outlier_stays_in_catalog_and_leaves_the_track_index(conn):
+    spec = tracks.SourceSpec(code="gpx:fixture", kind=tracks.KIND_GPX)
+    source_id = tracks.upsert_source(conn, spec)
+    conn.executemany("INSERT INTO track_points "
+                     "(track_source_id, ts_utc, latitude, longitude) VALUES (?,?,?,?)",
+                     [(source_id, 0, 40, 30), (source_id, 20, 42, 30),
+                      (source_id, 40, 40, 30)])
+    assert tracks.mark_outliers(conn) == 1
+    assert [row[0] for row in conn.execute(
+        "SELECT outlier FROM track_points ORDER BY ts_utc")] == [0, 1, 0]
+    assert tracks.TrackIndex.load(conn, 0, 40).times == [0, 40]
+
 # Точки задаются выражениями, а не литералами: pre-commit hook блокирует в
 # индексе строки вида `\d+\.\d{4,}` — они неотличимы от настоящих координат.
 BASE_LAT, BASE_LON = 55.75, 37.6
@@ -463,16 +476,18 @@ def test_interrupted_source_import_is_rolled_back(config, conn, tmp_path, monkey
     spec = tracks.SourceSpec(code="gpx:track.gpx", kind=tracks.KIND_GPX,
                              origin=str(gpx))
 
-    def interrupted(conn, spec, stream, normalizer):
-        tracks.upsert_source(conn, spec)
+    def interrupted(conn, staged):
+        tracks.upsert_source(conn, staged.spec)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(tracks, "store", interrupted)
+    monkeypatch.setattr(tracks, "replace_staged", interrupted)
     with pytest.raises(KeyboardInterrupt):
         trackruns._import_one(config, conn,
                               {"kind": tracks.KIND_GPX, "settings": {}}, spec)
     assert not conn.in_transaction
     assert conn.execute("SELECT COUNT(*) AS n FROM track_sources").fetchone()["n"] == 0
+    assert conn.execute("SELECT 1 FROM sqlite_temp_master "
+                        "WHERE name = 'incoming_track_points'").fetchone() is None
 
 
 def test_deduplication_is_recomputed_from_scratch(conn):

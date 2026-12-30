@@ -53,7 +53,8 @@
    (FINDINGS, 2026-09-26). Камеры и месяца у галереи нет — это сказано под
    таблицей, а не спрятано. #}
 {% set carried = ("&person=" ~ person_id if person_id else "")
-                 ~ ("&place=" ~ place_id if place_id else "") %}
+                 ~ ("&place=" ~ place_id if place_id else "")
+                 ~ ("&camera=" ~ (camera | urlencode) if camera else "") %}
 <div class="calendar-scroll">
 <table class="calendar">
   <tr>
@@ -74,7 +75,7 @@
          (3 if value * 2 <= matrix.peak else 4))) %}
     <td class="heat heat-{{ level }}"
         title="{{ months[month] }} {{ year }}: {{ value }}">
-      {%- if value %}<a href="{{ prefix }}/gallery?year={{ year }}{{ carried }}">{{ value }}</a>
+      {%- if value %}<a href="{{ prefix }}/gallery?year={{ year }}&amp;month={{ '%02d' | format(month) }}{{ carried }}">{{ value }}</a>
       {%- else %}<span class="muted">·</span>{% endif -%}
     </td>
     {% endfor %}
@@ -83,15 +84,12 @@
   {% endfor %}
 </table>
 </div>
-<p class="muted">
-  Число ведёт в галерею этого года с тем же человеком и местом. Месяца и камеры
-  галерея не различает, поэтому кадров там может оказаться больше, чем в ячейке.
-</p>
 {% else %}
 <p class="notice">Ни одного кадра с действующей датой под этим фильтром.</p>
 {% endif %}
 
 <h2>Пропуски</h2>
+<p><a href="{{ prefix }}/reconcile">Сверить внешнюю папку</a></p>
 <p class="muted">
   Правило целиком: месяц попадает сюда, если тот же месяц снимался хотя бы в
   {{ min_neighbours }} из соседних лет (±{{ neighbourhood }} года) — и при этом
@@ -112,6 +110,15 @@
       {{- "пусто, а обычно снимали" if gap.kind == "empty" else "необычно мало" }}
       {%- if gap.note %}<br><span class="pill">известно</span>
       <span class="muted">{{ gap.note }}</span>{% endif %}
+      {% if sessions %}
+      {% for row in sessions.get(gap.key, []) %}
+        <p>{{ row.source_path }} · новых {{ row.new_count }} ·
+          {{ {"checked": "проверено", "needs-import": "нужен перенос"}.get(row.verdict, "решения нет") }}
+          {% if row.note %}· {{ row.note }}{% endif %}
+        </p>
+      {% endfor %}
+      {% endif %}
+      <a href="{{ prefix }}/reconcile?month={{ gap.key }}">Сверить месяц</a>
     </td>
     <td>{{ gap.count }}</td>
     <td class="muted">{{ "%.0f" | format(gap.expected) }}
@@ -132,6 +139,21 @@
 </p>
 {% else %}
 <p>Пропусков по этому правилу нет.</p>
+{% endif %}
+
+{% if sessions %}
+<h3>История сверок</h3>
+<table>
+  <tr><th>месяц</th><th>источник</th><th>новых</th><th>решение</th></tr>
+  {% for month, rows in sessions.items() %}
+  {% for row in rows %}
+  <tr>
+    <td>{{ month }}</td><td>{{ row.source_path }}</td><td>{{ row.new_count }}</td>
+    <td>{{ {"checked": "проверено", "needs-import": "нужен перенос"}.get(row.verdict, "решения нет") }}</td>
+  </tr>
+  {% endfor %}
+  {% endfor %}
+</table>
 {% endif %}
 
 <h3>Известные периоды без съёмки</h3>

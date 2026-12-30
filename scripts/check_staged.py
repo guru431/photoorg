@@ -29,11 +29,13 @@ import sys
 from pathlib import Path
 
 BLOCKED_SUFFIXES = {
-    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".db", ".onnx",
+    ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal", ".db", ".onnx",
+    ".npy", ".npz", ".pack", ".pdf", ".rejected", ".staging", ".partial",
+    ".part", ".xmp", ".zip", ".7z", ".tar", ".gz",
     ".jpg", ".jpeg", ".jpe", ".png", ".gif", ".bmp", ".tif", ".tiff",
     ".webp", ".heic", ".heif", ".avif", ".cr2", ".cr3", ".nef", ".arw", ".dng",
 }
-BLOCKED_DIRS = ("data/",)
+BLOCKED_DIRS = ("data/", "scratch/", ".tmp/")
 
 # Разрешение относится к проверенным байтам по точному пути. Каталог целиком
 # открывать нельзя: в него легко сохранить снимок рабочего архива вместо стенда.
@@ -52,7 +54,7 @@ DEMO_SCREENSHOTS = {
 #: `data` не начинается с `data/`: проверка каталога его не видела, а `.gitignore`
 #: с `data/` не покрывал. Закоммиченная ссылка — это указатель на биометрию,
 #: который к тому же выглядит безобидной строкой в один десяток байтов (2026-08-15).
-BLOCKED_PATHS = ("data",)
+BLOCKED_PATHS = ("data", "scratch", ".tmp")
 
 #: Локальная конфигурация запрещается по имени, а не по содержимому. Правило
 #: проекта называет `config.toml` и `photoorg.toml` некоммитимыми наравне с
@@ -75,7 +77,8 @@ ALLOWED_NAMES = ("*.example.toml",)
 #: сломала бы ту самую проверку подлинности. Срабатывают там предельная широта
 #: проекции Меркатора и корень из двух пополам: математические постоянные,
 #: записанные с десятью знаками, потому что этого требует точность проекции.
-VENDORED = ("src/photoorg/web/static/vendor-",)
+VENDORED = tuple("src/photoorg/web/static/vendor-leaflet" + suffix
+                 for suffix in (".js", ".css", ".LICENSE.txt"))
 
 #: Файл, описывающий саму проверку. Он обязан содержать примеры того, что она
 #: ловит, — иначе правило нечем проверить. Координаты в нём заведомо не личные:
@@ -129,6 +132,8 @@ def text_head(content: bytes) -> str | None:
             head = head[:-1]
         if head and head[-1] & 0x80:
             head = head[:-1]
+    if b"\x00" in head:
+        return None
     try:
         return head.decode("utf-8")
     except UnicodeDecodeError:
@@ -199,7 +204,7 @@ def staged_files() -> list[str]:
     return [name for name in names if name]
 
 
-def staged_content(path: str) -> bytes:
+def staged_content(path: str) -> bytes | None:
     """Начало файла из индекса: столько, сколько смотрит `text_head`, и байт сверх.
 
     Прежний `capture_output` держал в памяти хука файл целиком, хотя проверяются
@@ -210,7 +215,7 @@ def staged_content(path: str) -> bytes:
 
     Недочитанный git снимается, а не дожидается: его вывод больше не нужен, и
     код возврата у оборванного процесса ничего не значит. У файла, уместившегося
-    целиком, он проверяется как раньше — отказ `git show` даёт пустое содержимое.
+    целиком, код возврата отличает пустой файл от отказа чтения.
     """
     with subprocess.Popen(["git", "show", f":{path}"], stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
@@ -218,7 +223,7 @@ def staged_content(path: str) -> bytes:
         if len(head) > MAX_TEXT_BYTES:
             proc.kill()
             return head
-    return head if proc.returncode == 0 else b""
+    return head if proc.returncode == 0 else None
 
 
 def load_stoplist(repo_root: Path) -> list[str]:
@@ -247,17 +252,17 @@ def check(repo_root: Path) -> list[str]:
 
         if (lowered in BLOCKED_PATHS
                 or any(lowered.startswith(prefix) for prefix in BLOCKED_DIRS)):
-            problems.append(f"{path}: файл внутри рабочего каталога data/")
+            directory = lowered.split("/", 1)[0]
+            problems.append(f"{path}: файл внутри рабочего каталога {directory}/")
             continue
 
         name = Path(lowered).name
-        if (not any(fnmatch.fnmatch(name, allowed) for allowed in ALLOWED_NAMES)
-                and any(fnmatch.fnmatch(name, blocked) for blocked in BLOCKED_NAMES)):
-            problems.append(
-                f"{path}: локальная конфигурация не коммитится "
-                "(реальные пути архива и password_hash); "
-                "коммитится только *.example.toml"
-            )
+        environment = name == ".env" or name.startswith(".env.")
+        if (environment or (
+                not any(fnmatch.fnmatch(name, allowed) for allowed in ALLOWED_NAMES)
+                and any(fnmatch.fnmatch(name, blocked) for blocked in BLOCKED_NAMES))):
+            problems.append(f"{path}: локальная конфигурация не коммитится "
+                            "(реальные пути и данные доступа)")
             continue
 
         if path in DEMO_SCREENSHOTS:
@@ -274,7 +279,7 @@ def check(repo_root: Path) -> list[str]:
                             f"({Path(path).suffix})")
             continue
 
-        if any(lowered.startswith(prefix) for prefix in VENDORED):
+        if path in VENDORED:
             continue
 
         # Содержимое проверяется у всего, что декодируется как UTF-8; у большого
@@ -285,8 +290,14 @@ def check(repo_root: Path) -> list[str]:
         # `.xml`, `.log`, `.env` — и поддерживать этот список в актуальном
         # состоянии нечем (FINDINGS, 2026-08-09). Двоичный файл опознаёт себя
         # сам — отказом декодирования, а изображения и базы отсеяны выше.
-        text = text_head(staged_content(path))
+        raw = staged_content(path)
+        if raw is None:
+            problems.append(f"{path}: не удалось проверить содержимое Git-индекса")
+            continue
+        text = text_head(raw)
         if text is None:
+            problems.append(f"{path}: разрешён только проверяемый текст UTF-8 "
+                            "или снимок стенда из списка")
             continue
 
         found = None if lowered in SELF_TEST else coordinate_in(text)

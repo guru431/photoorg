@@ -53,6 +53,8 @@ ALLOWED_STATIC = {
     "trip.js": JS,
     "compare.js": JS,
     "session.js": JS,
+    "media.js": JS,
+    "picker.js": JS,
     "vendor-leaflet.js": JS,
     "vendor-leaflet.css": CSS,
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -12,7 +13,7 @@ from threading import Barrier
 import pytest
 from PIL import Image
 
-from photoorg import cli, db, stories, storyexport
+from photoorg import cli, db, exports, stories, storyexport
 from photoorg.media import cache
 from photoorg.review import ReviewError
 
@@ -122,3 +123,39 @@ def test_simultaneous_story_exports_preserve_both_files(config, tmp_path, monkey
     assert not list(tmp_path.glob("*.part"))
     for path, title in zip(files, titles, strict=True):
         assert f"<h1>{title}</h1>" in path.read_text(encoding="utf-8")
+
+
+def test_sharing_excludes_hidden_place_and_records_release_policy(previews):
+    from contextlib import closing
+
+    from photoorg.geo import zones
+
+    with closing(db.connect(previews.storage.database)) as conn:
+        db.apply_migrations(conn)
+        conn.execute("INSERT INTO archive_roots (id, unc_path, created_at) "
+                     "VALUES (1, 'archive', 'fixed')")
+        for media_id in (1, 2):
+            conn.execute(
+                "INSERT INTO media_files (id, archive_root_id, rel_path, rel_path_key, "
+                "state, first_seen_at) VALUES (?, 1, ?, ?, 'indexed', 'fixed')",
+                (media_id, str(media_id), str(media_id)))
+        conn.execute("INSERT INTO places (id, name, name_source, kind, center_lat, "
+                     "center_lon, radius_m, member_count, created_at, updated_at) "
+                     "VALUES (1, 'Private', 'manual', 'manual', 55, 37, 100, 1, 'f', 'f')")
+        conn.execute("INSERT INTO place_memberships (media_id, place_id, source, status, "
+                     "updated_at) VALUES (2, 1, 'manual-place', 'confirmed', 'f')")
+        zones.add(conn, name="Private", latitude=55, longitude=37, radius_m=100,
+                  policy=zones.POLICY_HIDE)
+        manifest, frames = storyexport.sharing_view(
+            conn, {**MANIFEST, "title": "Private event"}, [ITEM, {**ITEM, "media_id": 2}])
+        assert [row["media_id"] for row in frames] == [1]
+        plan = storyexport.preview_plan(previews, manifest, frames, captions=storyexport.CAPTIONS)
+        policy = exports.release_policy(conn)
+        target = storyexport.publish_previews(previews, manifest, plan,
+                                              max_bytes=plan.size_bytes, policy=policy)
+    body = target.read_text(encoding="utf-8")
+    assert "Private event" not in body and "secret-name" not in body
+    assert "личное объяснение" not in body and "2020-01-01" not in body
+    record = json.loads(exports.manifest_path(previews).read_text(encoding="utf-8"))
+    assert all(record[key] == value for key, value in policy.items())
+    assert record["state"] == "complete" and len(record["sha256"]) == 64

@@ -1,0 +1,34 @@
+{% macro head(root) %}
+<link rel="stylesheet" href="{{ root }}/static/vendor-leaflet.css">
+{% endmacro %}
+
+{% macro scripts(root) %}
+<script src="{{ root }}/static/vendor-leaflet.js" defer></script>
+<script src="{{ root }}/static/picker.js" defer></script>
+{% endmacro %}
+
+{% macro fields(prefix, root, csrf, tiles, radius, point=none, fixed=false) %}
+{% if not fixed %}
+<input type="text" name="lat" aria-label="Широта" placeholder="широта">
+<input type="text" name="lon" aria-label="Долгота" placeholder="долгота">
+{% endif %}
+<input type="text" name="radius" aria-label="Радиус в метрах" value="{{ radius }}">
+<details data-geo-picker
+         data-search="{{ prefix }}/map/search" data-csrf="{{ csrf }}"
+         {% if tiles == "pack" %}data-tiles="{{ root }}/tiles/{z}/{x}/{y}.png"{% endif %}
+         {% if point %}data-lat="{{ point[0] }}" data-lon="{{ point[1] }}"{% endif %}
+         {% if fixed %}data-fixed{% endif %}>
+  <summary>{{ "Посмотреть радиус на карте" if fixed else "Выбрать точку на карте" }}</summary>
+  {% if not fixed %}
+  <label>Широта и долгота
+    <input type="text" name="coords" placeholder="55.75, 37.61" maxlength="160">
+  </label>
+  <div data-picker-tools hidden>
+    <label>Место или координаты <input type="search" data-picker-query maxlength="160"></label>
+    <button type="button" data-picker-search>Найти офлайн</button>
+    <div data-picker-results role="status"></div>
+  </div>
+  {% endif %}
+  <div class="geo-picker-map" data-picker-map hidden aria-label="Карта выбора координат"></div>
+</details>
+{% endmacro %}

@@ -4,16 +4,15 @@ DBSCAN здесь свой, а не из sklearn: зависимость рад�
 20 тысячах точек не окупается, а `haversine` в sklearn всё равно требует
 перевода в радианы и своей обёртки.
 
-Соседи ищутся окном по широте в отсортированном массиве: разница широт больше
-`eps` делает расстояние заведомо больше `eps` независимо от долготы, поэтому
-кандидаты отсекаются двоичным поиском, а не перебором всех пар. На точках,
-разбросанных по миру, это превращает квадрат в почти линейный проход.
+Сферическая сетка ограничивает поиск соседей по обеим координатам.
+Рёбра не материализуются: память пропорциональна числу точек даже в плотных
+группах.
 """
 
 from __future__ import annotations
 
-import bisect
 import math
+from itertools import product
 
 EARTH_RADIUS_M = 6_371_008.8
 
@@ -39,6 +38,31 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     a = (math.sin(dphi / 2) ** 2
          + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2)
     return 2 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _vector(lat: float, lon: float) -> tuple[float, float, float]:
+    phi, lam = math.radians(lat), math.radians(lon)
+    return math.cos(phi) * math.cos(lam), math.cos(phi) * math.sin(lam), math.sin(phi)
+
+
+def slerp(first: tuple[float, float], last: tuple[float, float],
+          fraction: float) -> tuple[float, float]:
+    a, b = _vector(*first), _vector(*last)
+    dot = max(-1.0, min(1.0, sum(x * y for x, y in zip(a, b))))
+    tangent = tuple(y - dot * x for x, y in zip(a, b))
+    length = math.hypot(*tangent)
+    angle = math.atan2(length, dot) * fraction
+    if length < 1e-12 and dot >= 0:
+        return first
+    if length < 1e-12:
+        # У антиподов направлений бесконечно много. Фиксируем одну дугу.
+        axis = min(range(3), key=lambda index: abs(a[index]))
+        tangent = tuple(float(i == axis) - a[axis] * x for i, x in enumerate(a))
+        length = math.hypot(*tangent)
+    x, y, z = (math.cos(angle) * value + math.sin(angle) * direction / length
+               for value, direction in zip(a, tangent))
+    longitude = (math.degrees(math.atan2(y, x)) + 180) % 360 - 180
+    return math.degrees(math.atan2(z, math.hypot(x, y))), longitude
 
 
 def centroid(points: list[tuple[float, float]]) -> tuple[float, float]:
@@ -72,27 +96,22 @@ def radius_of(points: list[tuple[float, float]], center: tuple[float, float]) ->
     return max(MIN_RADIUS_M, far + RADIUS_MARGIN_M)
 
 
-def _neighbors(points: list[tuple[float, float]], eps_m: float) -> list[list[int]]:
-    order = sorted(range(len(points)), key=lambda index: points[index][0])
-    latitudes = [points[index][0] for index in order]
-    eps_deg = eps_m / (EARTH_RADIUS_M * math.pi / 180)
+class SpatialGrid:
+    """Поиск кандидатов по хорде. Работает у полюсов и на антимеридиане."""
 
-    result: list[list[int]] = [[] for _ in points]
-    for position, index in enumerate(order):
-        lat, lon = points[index]
-        low = bisect.bisect_left(latitudes, lat - eps_deg, 0, position)
-        high = bisect.bisect_right(latitudes, lat + eps_deg, position, len(latitudes))
-        for other_position in range(low, high):
-            other = order[other_position]
-            if other == index:
-                continue
-            if other < index:
-                continue   # пара уже рассмотрена с другой стороны
-            other_lat, other_lon = points[other]
-            if haversine(lat, lon, other_lat, other_lon) <= eps_m:
-                result[index].append(other)
-                result[other].append(index)
-    return result
+    def __init__(self, points, radius_m: float) -> None:
+        self.step = max(1e-9, radius_m / EARTH_RADIUS_M * (1 + 1e-12))
+        self.keys = [self.key(point) for point in points]
+        self.cells: dict[tuple[int, ...], list[int]] = {}
+        for index, key in enumerate(self.keys):
+            self.cells.setdefault(key, []).append(index)
+
+    def key(self, point) -> tuple[int, ...]:
+        return tuple(math.floor(value / self.step) for value in _vector(*point))
+
+    @staticmethod
+    def nearby(key):
+        return product(*(range(value - 1, value + 2) for value in key))
 
 
 def dbscan(points: list[tuple[float, float]], *, eps_m: float,
@@ -102,30 +121,50 @@ def dbscan(points: list[tuple[float, float]], *, eps_m: float,
     Одиночная фотография кластера не образует: `min_samples` не меньше пяти по
     решению плана, поэтому случайная координата не превращается в «место».
     """
-    neighbors = _neighbors(points, eps_m)
+    if not math.isfinite(eps_m) or eps_m < 0 or min_samples < 1:
+        raise ValueError("eps должен быть конечным и неотрицательным, min_samples >= 1")
+    grid = SpatialGrid(points, eps_m)
+    unknown = {key: set(indices) for key, indices in grid.cells.items()}
     labels = [NOISE] * len(points)
     visited = [False] * len(points)
     cluster = 0
+
+    def is_core(index):
+        count = 0
+        point = points[index]
+        for key in grid.nearby(grid.keys[index]):
+            for other in grid.cells.get(key, ()):
+                if haversine(*point, *points[other]) <= eps_m:
+                    count += 1
+                    if count >= min_samples:
+                        return True
+        return False
 
     for index in range(len(points)):
         if visited[index]:
             continue
         visited[index] = True
-        if len(neighbors[index]) + 1 < min_samples:
+        if not is_core(index):
             continue
 
         labels[index] = cluster
-        queue = list(neighbors[index])
+        unknown[grid.keys[index]].remove(index)
+        queue = [index]
         while queue:
-            other = queue.pop()
-            if labels[other] == NOISE:
-                labels[other] = cluster
-            if visited[other]:
-                continue
-            visited[other] = True
-            if len(neighbors[other]) + 1 >= min_samples:
-                queue.extend(item for item in neighbors[other]
-                             if labels[item] == NOISE)
+            core = queue.pop()
+            for key in grid.nearby(grid.keys[core]):
+                pending = unknown.get(key)
+                if not pending:
+                    continue
+                reached = {other for other in pending
+                           if haversine(*points[core], *points[other]) <= eps_m}
+                pending.difference_update(reached)
+                for other in reached:
+                    labels[other] = cluster
+                    if not visited[other]:
+                        visited[other] = True
+                        if is_core(other):
+                            queue.append(other)
         cluster += 1
 
     return labels

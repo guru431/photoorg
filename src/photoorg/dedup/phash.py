@@ -92,14 +92,38 @@ def hamming(first: str, second: str) -> int:
     return (_as_int(first) ^ _as_int(second)).bit_count()
 
 
+def _indexed_pairs(values: list[int], max_distance: int):
+    """Four blocks suffice for an exact search within seven differing bits."""
+    shifts = (0, 16, 32, 48)
+    masks = (0,) if max_distance < 4 else (0, *(1 << bit for bit in range(16)))
+    indexes: list[dict[int, list[int]]] = [{} for _ in shifts]
+    pairs = []
+    for right, value in enumerate(values):
+        candidates: set[int] = set()
+        for shift, index in zip(shifts, indexes):
+            part = (value >> shift) & 0xFFFF
+            for mask in masks:
+                candidates.update(index.get(part ^ mask, ()))
+            index.setdefault(part, []).append(right)
+        for left in candidates:
+            distance = (values[left] ^ value).bit_count()
+            if distance <= max_distance:
+                pairs.append((left, right, distance))
+    pairs.sort()
+    return pairs
+
+
 def near_pairs(hashes, max_distance: int, block: int | None = None):
     """Пары индексов, чьи хеши отличаются не больше чем на `max_distance` бит.
 
-    Полное попарное сравнение на NumPy: 47 тысяч хешей — это 2.3 млрд пар, что в
-    векторном виде занимает секунды. Приблизительный индекс здесь был бы
-    преждевременной сложностью (раздел 6.3 плана про такие же меры для лиц).
+    При пороге до семи бит один из четырёх 16-битных блоков обязательно
+    отличается не более чем на один бит. Кандидаты проверяются точным
+    расстоянием. Для больших порогов выгоднее попарное сравнение NumPy.
     """
-    values = np.array([_as_int(value) for value in hashes], dtype=np.uint64)
+    codes = [_as_int(value) for value in hashes]
+    if block is None and 0 <= max_distance <= 7:
+        return _indexed_pairs(codes, max_distance)
+    values = np.array(codes, dtype=np.uint64)
     count = len(values)
     if count < 2:
         return []

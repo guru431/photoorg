@@ -156,6 +156,7 @@ def test_interrupted_repair_can_resume_without_restart(catalog, monkeypatch):
     assert repair.plan(config, conn, [1])[0].status == "healthy"
 
 
+@pytest.mark.integration
 def test_cli_repair_plan_does_not_read_originals(catalog, monkeypatch, capsys):
     config, conn = catalog
     key = keys(conn)[1]
@@ -200,7 +201,7 @@ def test_an_interruption_before_bad_pack_reference_is_dropped_is_detected_on_ret
         store.add_many(cache.KIND_THUMBNAILS, [(key, b"broken")])
         Path(cache.path_for(root, key)).unlink()
 
-        def interrupt(*args):
+        def interrupt(*args, **kwargs):
             raise KeyboardInterrupt
 
         with monkeypatch.context() as patch:

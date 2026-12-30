@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import shutil
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -30,11 +32,34 @@ BASE_URL = "https://exiftool.org"
 USER_AGENT = "photoorg/0.1 (local photo archive indexer)"
 
 ZIP_MAGIC = b"PK\x03\x04"
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
+VERSION = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}")
+
+
+class HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise RuntimeError("Источник ExifTool перенаправил запрос за пределы HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def https_open(url: str, *, timeout: int):
+    if urllib.parse.urlsplit(url).scheme != "https":
+        raise RuntimeError("Загрузка ExifTool разрешена только по HTTPS")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    return urllib.request.build_opener(HTTPSRedirectHandler()).open(request, timeout=timeout)
+
+
+def valid_version(value: str) -> str:
+    if VERSION.fullmatch(value) is None:
+        raise ValueError("Ожидается номер версии ExifTool вида 13.59")
+    return value
 
 
 def sources(version: str) -> list[str]:
     """Официальные зеркала. exiftool.org отдаёт Windows-сборку через SourceForge,
     прямая ссылка в корне сайта существует не для каждой версии."""
+    version = valid_version(version)
     return [
         f"https://sourceforge.net/projects/exiftool/files/exiftool-{version}_64.zip/download",
         f"{BASE_URL}/exiftool-{version}_64.zip",
@@ -42,12 +67,16 @@ def sources(version: str) -> list[str]:
 
 
 def download(url: str, target: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=180) as response:
+    with https_open(url, timeout=180) as response:
         if response.status != 200:
             raise RuntimeError(f"{url} вернул HTTP {response.status}")
+        remaining = MAX_DOWNLOAD_BYTES
         with open(target, "wb") as handle:
-            shutil.copyfileobj(response, handle)
+            while chunk := response.read(min(1 << 20, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise RuntimeError("Архив ExifTool превышает допустимый размер")
+                handle.write(chunk)
     with open(target, "rb") as handle:
         if handle.read(4) != ZIP_MAGIC:
             raise RuntimeError(
@@ -76,10 +105,11 @@ def sha256(path: Path) -> str:
 
 
 def latest_version() -> str:
-    request = urllib.request.Request(f"{BASE_URL}/ver.txt",
-                                     headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return response.read().decode("ascii").strip()
+    with https_open(f"{BASE_URL}/ver.txt", timeout=60) as response:
+        value = response.read(33)
+        if len(value) > 32:
+            raise RuntimeError("Ответ с версией ExifTool превышает допустимый размер")
+        return valid_version(value.decode("ascii").strip())
 
 
 #: Имена, по которым каталог узнаётся как прежняя установка: исполняемый файл
@@ -160,7 +190,7 @@ def main() -> int:
               file=sys.stderr)
         return 4
 
-    version = args.version or latest_version()
+    version = valid_version(args.version) if args.version is not None else latest_version()
     print(f"Версия: {version}")
 
     with tempfile.TemporaryDirectory() as workdir:

@@ -73,20 +73,24 @@ SELECT a.id, a.person_id, a.face_id, a.source,
        MAX(a.validation_hold, COALESCE(v.held, 0)) AS validation_hold,
        d.quality_bin,
        CAST(substr(ed.effective_at, 1, 4) AS INTEGER) AS year,
-       e.vector
+       fa.age, e.vector
 FROM face_assignments a
 JOIN face_detections d ON d.id = a.face_id
 JOIN face_embeddings e ON e.face_id = a.face_id
 JOIN media_effective_dates ed ON ed.media_id = a.media_id
+LEFT JOIN face_attributes fa ON fa.face_id = d.id
 LEFT JOIN validation_manifest v ON v.media_id = a.media_id
 WHERE a.status = 'confirmed' AND a.person_id IS NOT NULL
 ORDER BY a.person_id, a.id
 """
 
 CANDIDATE_QUERY = """
-SELECT d.id AS face_id, d.quality_bin, e.vector
+SELECT d.id AS face_id, d.quality_bin, e.vector, fa.age,
+       CAST(substr(ed.effective_at, 1, 4) AS INTEGER) AS year
 FROM face_detections d
 JOIN face_embeddings e ON e.face_id = d.id
+LEFT JOIN media_effective_dates ed ON ed.media_id = d.media_id
+LEFT JOIN face_attributes fa ON fa.face_id = d.id
 WHERE NOT EXISTS (SELECT 1 FROM face_assignments a WHERE a.face_id = d.id
                   AND a.status IN ('confirmed', 'not-in-directory'))
 ORDER BY d.id
@@ -140,6 +144,12 @@ def group_intervals(rows: list[dict], birth_years: dict[int, int | None]
 
 def rebuild_prototypes(conn, run_id: int, counters: SuggestCounters) -> int:
     """Пересчитывает прототипы всех людей. Подтверждения при этом не меняются."""
+    rows = _prototype_rows(conn, run_id, counters)
+    _store_prototypes(conn, rows, counters)
+    return len(rows)
+
+
+def _prototype_rows(conn, run_id: int, counters: SuggestCounters) -> list[tuple]:
     working_model(conn)
     people = {row["id"]: dict(row) for row in conn.execute(
         "SELECT id, birth_year, active, prototypes_from_confirmed FROM people")}
@@ -149,9 +159,8 @@ def rebuild_prototypes(conn, run_id: int, counters: SuggestCounters) -> int:
             if not row["validation_hold"] and people.get(row["person_id"], {}).get("active")]
     grouped = group_intervals(rows, birth_years)
 
-    conn.execute("DELETE FROM person_prototypes")
     now = utcnow()
-    total = 0
+    prepared = []
     for (person_id, interval), members in sorted(grouped.items()):
         vectors = np.stack([item["embedding"] for item in members])
         if people[person_id]["prototypes_from_confirmed"]:
@@ -173,51 +182,54 @@ def rebuild_prototypes(conn, run_id: int, counters: SuggestCounters) -> int:
                     if item["source"] != identity.SOURCE_MANUAL]
         chosen = identity.select_prototypes(manual, auto, vectors)
         for index in chosen:
-            conn.execute(
-                "INSERT INTO person_prototypes (person_id, face_id, interval_start, "
-                "interval_end, origin, analysis_run_id, created_at) "
-                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(person_id, face_id) DO NOTHING",
-                (person_id, members[index]["face_id"], interval[0], interval[1],
-                 members[index]["source"], run_id, now))
-            total += 1
+            prepared.append((person_id, members[index]["face_id"], interval[0], interval[1],
+                             members[index]["source"], run_id, now))
         counters.intervals += 1
 
     counters.people = sum(1 for row in people.values() if row["active"])
-    counters.prototypes = total
+    counters.prototypes = len(prepared)
+    return prepared
+
+
+def _store_prototypes(conn, rows: list[tuple], counters: SuggestCounters) -> None:
+    conn.execute("DELETE FROM person_prototypes")
+    conn.executemany(
+        "INSERT INTO person_prototypes (person_id, face_id, interval_start, "
+        "interval_end, origin, analysis_run_id, created_at) "
+        "VALUES (?,?,?,?,?,?,?) ON CONFLICT(person_id, face_id) DO NOTHING", rows)
     counters.gaps = len(coverage_gaps(conn))
-    return total
 
 
-def coverage_gaps(conn) -> list[dict]:
+def coverage_gaps(conn, *, person_id: int | None = None) -> list[dict]:
     """Интервалы, в которых у человека есть подтверждённые лица, но нет прототипов.
 
     Пробел означает нехватку разнообразия эталонов этих лет, а не запрет
     распознавания: сравнение использует прототипы всех интервалов.
     """
-    people = {row["id"]: row["birth_year"] for row in conn.execute(
-        "SELECT id, birth_year FROM people WHERE active = 1")}
-    have: dict[tuple[int, tuple[int, int]], int] = {}
-    for row in conn.execute(
-            "SELECT person_id, interval_start, interval_end, COUNT(*) AS n "
-            "FROM person_prototypes GROUP BY person_id, interval_start, interval_end"):
-        have[(row["person_id"], (row["interval_start"], row["interval_end"]))] = row["n"]
-
-    gaps = []
-    for row in confirmed_faces(conn):
-        if row["person_id"] not in people or row["year"] is None:
-            continue
-        interval = identity.interval_of(int(row["year"]), people[row["person_id"]])
-        if (row["person_id"], interval) not in have:
-            gaps.append({"person_id": row["person_id"], "interval": interval})
-    unique = {(item["person_id"], item["interval"]) for item in gaps}
-    return [{"person_id": person, "interval": interval} for person, interval in
-            sorted(unique)]
+    params = () if person_id is None else (person_id,)
+    prototype_filter = "" if person_id is None else " WHERE person_id = ?"
+    face_filter = "" if person_id is None else " AND a.person_id = ?"
+    have = {(person, (start, end)) for person, start, end in conn.execute(
+        "SELECT DISTINCT person_id, interval_start, interval_end FROM person_prototypes"
+        + prototype_filter, params)}
+    years = conn.execute(
+        "SELECT DISTINCT a.person_id, p.birth_year, "
+        "CAST(substr(ed.effective_at, 1, 4) AS INTEGER) FROM face_assignments a "
+        "JOIN people p ON p.id = a.person_id AND p.active = 1 "
+        "JOIN media_effective_dates ed ON ed.media_id = a.media_id "
+        "WHERE a.status = 'confirmed' AND ed.effective_at IS NOT NULL AND "
+        "EXISTS (SELECT 1 FROM face_embeddings e WHERE e.face_id = a.face_id)"
+        + face_filter, params)
+    required = {(person, identity.interval_of(year, birth_year))
+                for person, birth_year, year in years}
+    return [{"person_id": person, "interval": interval}
+            for person, interval in sorted(required - have)]
 
 
 # --- предложения ------------------------------------------------------------
 
 LOCAL_PROTOTYPE_QUERY = """
-SELECT t.person_id, e.vector, e.preprocessing_id, e.model_sha256
+SELECT t.person_id, e.vector, e.preprocessing_id, e.model_sha256, t.interval_start, t.interval_end
 FROM person_prototypes t
 JOIN face_embeddings e ON e.face_id = t.face_id
 JOIN people p ON p.id = t.person_id AND p.active = 1
@@ -225,7 +237,7 @@ ORDER BY t.person_id, t.face_id
 """
 
 CACHED_PROTOTYPE_QUERY = """
-SELECT c.person_id, c.vector, c.preprocessing_id, c.model_sha256
+SELECT c.person_id, c.vector, c.preprocessing_id, c.model_sha256, c.interval_start, c.interval_end
 FROM directory_prototype_cache c
 JOIN people p ON p.id = c.person_id AND p.active = 1
 ORDER BY c.person_id, c.prototype_id
@@ -284,8 +296,11 @@ class Matcher:
                         for person in self.people}
         self.matrix = (np.stack([vector_of(row["vector"]) for row in rows])
                        if rows else np.zeros((0, 512), dtype=np.float32))
-        self.deltas = {row["id"]: row["threshold_delta"] for row in conn.execute(
-            "SELECT id, threshold_delta FROM people")}
+        self.intervals = np.array([(row["interval_start"], row["interval_end"]) for row in rows],
+                                  dtype=np.int16).reshape((-1, 2))
+        people = list(conn.execute("SELECT id, birth_year, threshold_delta FROM people"))
+        self.deltas = {row["id"]: row["threshold_delta"] for row in people}
+        self.birth_years = {row["id"]: row["birth_year"] for row in people}
         # Действующее решение о порогах (раздел 12.5). Импорт отложенный: `lab`
         # обращается к `suggest` за матчером, и обоюдный импорт на уровне модуля
         # разошёлся бы по кругу.
@@ -310,7 +325,7 @@ class Matcher:
     def __bool__(self) -> bool:
         return bool(self.people)
 
-    def scores(self, vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def scores(self, vectors: np.ndarray, *, years=None, ages=None) -> tuple[np.ndarray, np.ndarray]:
         """Эмбеддинги → (лучшее сходство с человеком, число голосов), по людям.
 
         Обе матрицы имеют форму `(лиц, людей)`: сходство агрегируется внутри
@@ -318,17 +333,46 @@ class Matcher:
         прототипов превысило нижний порог.
         """
         raw = np.asarray(vectors, dtype=np.float32) @ self.matrix.T
+        years = np.asarray(years, dtype=float) if years is not None else None
+        ages = np.asarray(ages, dtype=float) if ages is not None else None
         best = np.empty((raw.shape[0], len(self.people)), dtype=np.float32)
         votes = np.empty((raw.shape[0], len(self.people)), dtype=np.int32)
         for person, columns in self.columns.items():
             part = raw[:, columns]
+            if years is not None:
+                capture = years
+                birth = self.birth_years.get(person)
+                if ages is not None and birth is not None:
+                    capture = np.where(np.isnan(years) & (ages >= 0) & (ages <= 120),
+                                       birth + ages, years)
+                starts, ends = self.intervals[columns].T
+                gap = np.maximum(starts - capture[:, None], capture[:, None] - ends)
+                in_period = np.any(gap <= 0, axis=1, keepdims=True)
+                part[in_period & (gap > 15)] -= 0.04
             position = self.index[person]
             best[:, position] = part.max(axis=1)
             votes[:, position] = (part >= identity.SIMILARITY_LOW).sum(axis=1)
         return best, votes
 
+    def scores_of(self, rows: list[dict], vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        def capture_year(value):
+            text = str(value)
+            return int(text) if len(text) == 4 and text.isascii() and text.isdecimal() else None
+
+        return self.scores(vectors, years=[capture_year(row["year"]) for row in rows],
+                          ages=[row["age"] for row in rows])
+
+    def interval_match(self, person_id: int | None, year: int | None, age: float | None) -> bool:
+        if person_id is None:
+            return False
+        if year is None and age is not None and 0 <= age <= 120:
+            birth = self.birth_years.get(person_id)
+            year = birth + age if birth is not None else None
+        return year is not None and any(start <= year <= end
+                                       for start, end in self.intervals[self.columns[person_id]])
+
     def verdict(self, best_row: np.ndarray, votes_row: np.ndarray, *,
-                quality_bin: str, excluded: set[int],
+                quality_bin: str, excluded: set[int] | None = None,
                 high_override: float | None = None,
                 margin_override: float | None = None) -> identity.Verdict:
         """Строка сходств → зона решения. Правило ранжирования одно на проект.
@@ -375,22 +419,26 @@ def rejections(conn) -> dict[int, set[int]]:
 
 def suggest_faces(conn, run_id: int, counters: SuggestCounters, *,
                   progress=None) -> None:
+    _store_suggestions(conn, _suggestion_rows(conn, run_id, counters, progress=progress))
+
+
+def _suggestion_rows(conn, run_id: int, counters: SuggestCounters, *,
+                     progress=None) -> list[tuple]:
     matcher = Matcher(conn)
     counters.prototypes_dropped = matcher.dropped
-    conn.execute("DELETE FROM face_suggestions")
     if not matcher:
-        return
+        return []
 
     excluded_by_face = rejections(conn)
     rows = [dict(row) for row in conn.execute(CANDIDATE_QUERY)]
     counters.candidates = len(rows)
     now = utcnow()
+    payload = []
 
     for start in range(0, len(rows), CHUNK):
         block = rows[start:start + CHUNK]
         vectors = np.stack([vector_of(row["vector"]) for row in block])
-        best, votes = matcher.scores(vectors)
-        payload = []
+        best, votes = matcher.scores_of(block, vectors)
         for position, row in enumerate(block):
             excluded = excluded_by_face.get(row["face_id"], set())
             if excluded:
@@ -401,19 +449,25 @@ def suggest_faces(conn, run_id: int, counters: SuggestCounters, *,
             payload.append((row["face_id"], run_id, verdict.person_id,
                             verdict.similarity, verdict.margin, verdict.votes,
                             verdict.zone, verdict.runner_up_id,
-                            verdict.runner_up_similarity, now))
+                            verdict.runner_up_similarity, now,
+                            int(matcher.interval_match(verdict.person_id, row["year"], row["age"]))))
             if verdict.zone == identity.ZONE_BATCH:
                 counters.batch += 1
             elif verdict.zone == identity.ZONE_SUGGESTED:
                 counters.suggested += 1
             else:
                 counters.unknown += 1
-        conn.executemany(
-            "INSERT INTO face_suggestions (face_id, analysis_run_id, person_id, "
-            "similarity, margin, votes, zone, runner_up_id, runner_up_similarity, "
-            "created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", payload)
         if progress:
             progress(min(start + CHUNK, len(rows)), len(rows))
+    return payload
+
+
+def _store_suggestions(conn, rows: list[tuple]) -> None:
+    conn.execute("DELETE FROM face_suggestions")
+    conn.executemany(
+        "INSERT INTO face_suggestions (face_id, analysis_run_id, person_id, "
+        "similarity, margin, votes, zone, runner_up_id, runner_up_similarity, "
+        "created_at, interval_match) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
 
 
 def sync_directory(conn, *, archive_id: str, directory=None) -> tuple[int, int]:
@@ -425,7 +479,11 @@ def sync_directory(conn, *, archive_id: str, directory=None) -> tuple[int, int]:
     """
     handle, owned = directory_mod.resolve(conn, directory)
     try:
+        if not handle.in_transaction:
+            handle.execute("BEGIN IMMEDIATE")
         published = directory_mod.publish(handle, conn, archive_id)
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         directory_mod.project(handle, conn)
         cached = directory_mod.refresh_cache(handle, conn, archive_id)
         handle.commit()
@@ -467,17 +525,25 @@ def run(config: Config, conn, *, progress=None, directory=None) -> SuggestResult
 
     status = "completed"
     try:
+        prepared = dependencies.prepare(conn, "prototypes")
+        prototypes = _prototype_rows(conn, run_id, counters)
         conn.execute("BEGIN IMMEDIATE")
-        rebuild_prototypes(conn, run_id, counters)
+        if not dependencies.inputs_match(conn, prepared):
+            raise ReviewError("Входы эталонов изменились. Повторите photoorg faces suggest.")
+        _store_prototypes(conn, prototypes, counters)
+        dependencies.stamp(conn, "prototypes", run_id=run_id, prepared=prepared)
         conn.commit()
         sync_directory(conn, archive_id=config.archive_id, directory=directory)
+        prepared = dependencies.prepare(conn, "face-suggestions")
+        suggestions = _suggestion_rows(conn, run_id, counters, progress=progress)
         conn.execute("BEGIN IMMEDIATE")
-        suggest_faces(conn, run_id, counters, progress=progress)
+        if not dependencies.inputs_match(conn, prepared):
+            raise ReviewError("Входы предложений изменились. Повторите photoorg faces suggest.")
+        _store_suggestions(conn, suggestions)
         # Отметка реестра зависимостей (раздел 12.2): при каком состоянии входов
         # посчитаны эталоны и предложения. Без неё «устарело ли» определялось бы
         # временем прогона, а оно меняется и от пересчёта, ничего не изменившего.
-        dependencies.stamp(conn, "prototypes", run_id=run_id)
-        dependencies.stamp(conn, "face-suggestions", run_id=run_id)
+        dependencies.stamp(conn, "face-suggestions", run_id=run_id, prepared=prepared)
         conn.commit()
     except BaseException as exc:
         conn.rollback()
@@ -537,8 +603,6 @@ def validate(conn) -> dict:
 
     holdout = [row for row in confirmed_faces(conn) if row["validation_hold"]]
     result["holdout"] = len(holdout)
-    excluded_by_face = rejections(conn)
-
     genuine: list[tuple[bool, float]] = []
     # Каждый человек справочника присутствует в отчёте, даже если про него не
     # измерено ничего: строка с прочерками говорит «не измерено», а отсутствие
@@ -549,11 +613,10 @@ def validate(conn) -> dict:
 
     if holdout:
         vectors = np.stack([row["embedding"] for row in holdout])
-        best, votes = matcher.scores(vectors)
+        best, votes = matcher.scores_of(holdout, vectors)
         for position, row in enumerate(holdout):
             verdict = matcher.verdict(
-                best[position], votes[position], quality_bin=row["quality_bin"],
-                excluded=excluded_by_face.get(row["face_id"], set()))
+                best[position], votes[position], quality_bin=row["quality_bin"])
             truth = row["person_id"]
             hit = verdict.person_id == truth
             genuine.append((hit, verdict.similarity))
@@ -574,13 +637,16 @@ def validate(conn) -> dict:
 
     # Дистракторы: лица, о которых человек сказал, что их нет в справочнике.
     distractor_rows = [dict(row) for row in conn.execute(
-        "SELECT e.vector FROM face_assignments a "
+        "SELECT e.vector, fa.age, CAST(substr(ed.effective_at, 1, 4) AS INTEGER) AS year "
+        "FROM face_assignments a "
         "JOIN face_embeddings e ON e.face_id = a.face_id "
+        "LEFT JOIN media_effective_dates ed ON ed.media_id = a.media_id "
+        "LEFT JOIN face_attributes fa ON fa.face_id = a.face_id "
         "WHERE a.status = 'not-in-directory'")]
     impostor: list[float] = []
     if distractor_rows:
         vectors = np.stack([vector_of(row["vector"]) for row in distractor_rows])
-        best, _ = matcher.scores(vectors)
+        best, _ = matcher.scores_of(distractor_rows, vectors)
         impostor = [float(value) for value in best.max(axis=1)]
     result["distractors"] = len(impostor)
 
@@ -615,15 +681,18 @@ def validate(conn) -> dict:
 def _rejections_in_batch(conn, matcher: Matcher) -> int:
     """Сколько отрицаний попало бы в зону пакетного подтверждения сейчас."""
     rows = [dict(row) for row in conn.execute(
-        "SELECT a.person_id, d.quality_bin, e.vector FROM face_assignments a "
+        "SELECT a.person_id, d.quality_bin, e.vector, fa.age, "
+        "CAST(substr(ed.effective_at, 1, 4) AS INTEGER) AS year FROM face_assignments a "
         "JOIN face_detections d ON d.id = a.face_id "
         "JOIN face_embeddings e ON e.face_id = a.face_id "
+        "LEFT JOIN media_effective_dates ed ON ed.media_id = a.media_id "
+        "LEFT JOIN face_attributes fa ON fa.face_id = a.face_id "
         "WHERE a.status = 'rejected' AND a.person_id IS NOT NULL")]
     if not rows or not matcher:
         return 0
 
     vectors = np.stack([vector_of(row["vector"]) for row in rows])
-    best, votes = matcher.scores(vectors)
+    best, votes = matcher.scores_of(rows, vectors)
     risky = 0
     for position, row in enumerate(rows):
         column = matcher.index.get(row["person_id"])

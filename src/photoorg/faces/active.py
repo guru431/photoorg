@@ -59,6 +59,15 @@ SCAN_LIMIT = 3000
 COVERAGE_BONUS = 2.0
 
 CANDIDATES = """
+WITH candidates AS MATERIALIZED (
+    SELECT face_id FROM face_suggestions INDEXED BY idx_face_suggestions_contested
+    WHERE person_id IS NOT NULL AND runner_up_id IS NOT NULL
+      AND (margin IS NULL OR margin < ?)
+    UNION
+    SELECT m.face_id FROM face_clusters c
+    JOIN face_cluster_members m ON m.cluster_id = c.id
+    WHERE c.people_inside > 1
+)
 SELECT d.id AS face_id, d.media_id, d.crop_key, d.quality_bin, d.det_score,
        d.analysis_run_id, d.bbox_x, d.bbox_y, d.bbox_w, d.bbox_h,
        f.rel_path, md.cache_key AS thumb_key, ed.effective_at AS taken_at,
@@ -68,20 +77,21 @@ SELECT d.id AS face_id, d.media_id, d.crop_key, d.quality_bin, d.det_score,
        m.cluster_id, c.size AS cluster_size, c.people_inside,
        c.likely_person_id, c.likely_votes,
        fa.age
-FROM face_detections d
-JOIN media_files f ON f.id = d.media_id
-JOIN media_effective_dates ed ON ed.media_id = d.media_id
+FROM candidates selected
+CROSS JOIN face_detections d ON d.id = selected.face_id
+CROSS JOIN media_files f ON f.id = d.media_id
+CROSS JOIN media_effective_dates ed ON ed.media_id = d.media_id
 LEFT JOIN media_derivatives md ON md.media_id = d.media_id
 LEFT JOIN face_suggestions s ON s.face_id = d.id
 LEFT JOIN face_cluster_members m ON m.face_id = d.id
 LEFT JOIN face_clusters c ON c.id = m.cluster_id
 LEFT JOIN face_attributes fa ON fa.face_id = d.id
-WHERE NOT EXISTS (SELECT 1 FROM face_assignments a WHERE a.face_id = d.id
+WHERE f.state = 'indexed'
+  AND NOT EXISTS (SELECT 1 FROM face_assignments a WHERE a.face_id = d.id
                   AND a.status IN ('confirmed','not-in-directory'))
   AND NOT EXISTS (SELECT 1 FROM face_deferrals fd WHERE fd.face_id=d.id
                  AND (fd.until_at IS NULL OR fd.until_at > photoorg_now()))
-  AND (s.runner_up_id IS NOT NULL OR c.people_inside > 1)
-ORDER BY COALESCE(c.size, 0) DESC, COALESCE(s.margin, 1.0) ASC
+ORDER BY COALESCE(c.size, 0) DESC, COALESCE(s.margin, 1.0) ASC, d.id
 LIMIT ?
 """
 
@@ -181,7 +191,7 @@ def _prototype_intervals(conn) -> set[tuple[int, int, int]]:
 
 def tasks(conn, *, limit: int = 60, scan: int = SCAN_LIMIT) -> dict:
     """Задания по убыванию ожидаемой пользы вместе с разбором каждой оценки."""
-    rows = [dict(row) for row in conn.execute(CANDIDATES, (scan,))]
+    rows = [dict(row) for row in conn.execute(CANDIDATES, (MARGIN_WIDE, scan))]
     people = {int(row["id"]): dict(row) for row in conn.execute(
         "SELECT id, name, birth_year FROM people")}
 
@@ -193,12 +203,22 @@ def tasks(conn, *, limit: int = 60, scan: int = SCAN_LIMIT) -> dict:
     from .suggest import rejections  # noqa: PLC0415
     excluded = rejections(conn)
 
+    from .cluster import bridge_preview  # noqa: PLC0415
+    mixed = list(dict.fromkeys(row["cluster_id"] for row in rows
+                               if row["cluster_id"] and row["people_inside"] > 1))
+    bridges = {face["id"] for cluster_id in mixed[:3]
+               for face in (bridge_preview(conn, cluster_id) or {}).get("faces", ())}
+
     found: list[Task] = []
     for row in rows:
         cluster_id = int(row["cluster_id"]) if row["cluster_id"] else None
         first = second = None
         origin = "suggestion"
-        if row["first_id"] and row["second_id"]:
+        if row["face_id"] in bridges and len(inside.get(cluster_id, [])) > 1:
+            origin = "bridge"
+            first, second = (dict(entry) for entry in inside[cluster_id][:2])
+        elif (row["first_id"] and row["second_id"]
+                and (row["margin"] is None or row["margin"] < MARGIN_WIDE)):
             first = _person(people, row["first_id"], row["first_similarity"])
             second = _person(people, row["second_id"], row["second_similarity"])
         elif cluster_id and len(inside.get(cluster_id, [])) > 1:
@@ -223,11 +243,11 @@ def tasks(conn, *, limit: int = 60, scan: int = SCAN_LIMIT) -> dict:
             cluster_open=open_faces.get(cluster_id or -1, 0),
             mixed=bool(row["people_inside"] and row["people_inside"] > 1),
             age=row["age"])
-        _score(task, row["margin"], people, prototypes)
+        _score(task, row["margin"] if origin == "suggestion" else None, people, prototypes)
         if task.score > 0:
             found.append(task)
 
-    found.sort(key=lambda task: (-task.score, task.face_id))
+    found.sort(key=lambda task: (task.origin != "bridge", -task.score, task.face_id))
     return {"tasks": found[:limit], "considered": len(rows),
             "matched": len(found), "scan_limit": scan,
             "truncated": len(rows) >= scan}

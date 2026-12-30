@@ -513,7 +513,7 @@ RUN_TIMEOUT_BASE_SECONDS = 120.0
 RUN_TIMEOUT_PER_FILE_SECONDS = 3.0
 
 
-def _run(config, args_path: Path, *, files: int = 1) -> tuple[int, str]:
+def _run(config, args_path: Path, *, files: int = 1, cwd: Path | None = None) -> tuple[int, str]:
     """Запуск ExifTool одним заданием. Код возврата 1 — это «часть файлов не
     прошла условие», а не общий отказ, и разбирается сверкой после записи.
 
@@ -527,7 +527,7 @@ def _run(config, args_path: Path, *, files: int = 1) -> tuple[int, str]:
             [str(config.exiftool_path), "-@", str(args_path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
-            timeout=budget)
+            timeout=budget, cwd=cwd)
     except subprocess.TimeoutExpired as exc:
         output = "".join(
             part.decode("utf-8", "replace") if isinstance(part, bytes) else part
@@ -570,12 +570,12 @@ def sidecars(config, plan: WritePlan) -> Path:
     for number, item in enumerate(plan.items, start=1):
         # Имя достаётся из каноничного пути базы, а не из `Path`: на Linux тот
         # не увидел бы в нём разделителей и вернул бы всю строку одним «именем».
-        name = PureWindowsPath(item.rel_path).stem
+        name = PureWindowsPath(item.rel_path).stem.replace("%", "_")
         out = target / f"{number:04d}-{name}.xmp"
         written.append(out)
-        source, sidecar = _argfile_path(item.path), _argfile_path(str(out))
+        source, sidecar = _argfile_path(item.path), _argfile_path(out.name)
         lines += ["-charset", "filename=UTF8", "-charset", "exiftool=UTF8",
-                  "-tagsfromfile", source, "-all:all", "-o", sidecar,
+                  "-tagsfromfile", "@", "-all:all", "-o", sidecar,
                   source, "-execute"]
         lines += ["-charset", "filename=UTF8", "-charset", "exiftool=UTF8",
                   "-overwrite_original_in_place"]
@@ -585,7 +585,7 @@ def sidecars(config, plan: WritePlan) -> Path:
 
     args_path = target / "sidecar.args"
     args_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-    code, output = _run(config, args_path, files=len(written))
+    code, output = _run(config, args_path.absolute(), files=len(written), cwd=target)
     if code not in (0, 1):
         # Молчаливый отказ здесь дороже, чем кажется: человек принимает решение
         # о записи в оригиналы по этому предпросмотру, а каталог без части .xmp
@@ -610,16 +610,18 @@ def _copy_original(item: PlanItem, files_root: Path) -> tuple[str, str | None]:
     # этого на Linux получился бы один файл с обратными слэшами в имени, а
     # `exif rollback` искал бы копию по дереву и не находил.
     target = files_root / archivegate.to_fs(item.rel_path)
-    os.makedirs(os.path.dirname(paths.extended(str(target))), exist_ok=True)
     try:
-        shutil.copyfile(paths.extended(item.path), paths.extended(str(target)))
-        digest, size = fileops.sha256_of(str(target))
-    except OSError as exc:
+        def verify_copy(temporary):
+            digest, size = fileops.sha256_of(temporary)
+            if digest != item.sha256 or size != item.size:
+                raise ExifWriteError("копия не совпала с оригиналом по SHA-256")
+
+        with (open(paths.extended(item.path), "rb") as source,
+              fileops.publishing(target, binary=True, durable=True,
+                                 before_replace=verify_copy) as destination):
+            shutil.copyfileobj(source, destination, length=fileops.READ_CHUNK)
+    except (OSError, ExifWriteError) as exc:
         return "", f"копия не создана: {exc}"
-    if digest != item.sha256 or size != item.size:
-        # Копия, отличная от оригинала, откатить запись не позволит, а выглядит
-        # как страховка. Это худший из возможных исходов, поэтому — отказ.
-        return "", "копия не совпала с оригиналом по SHA-256"
     return str(target), None
 
 
@@ -724,6 +726,9 @@ def apply(config, conn, plan: WritePlan, *, author: str = AUTHOR,
             if progress:
                 progress(position + 1, len(plan.items))
 
+    fileops.sync_directory(root)
+    fileops.sync_directory(root.parent)
+
     # ExifTool получает имена, а не дескрипторы, поэтому последняя проверка —
     # прямо перед запуском: родитель тот же и файл тот же, что открывался при
     # снятии суммы. Иначе между копией оригинала и записью остаётся окно, в
@@ -754,8 +759,7 @@ def apply(config, conn, plan: WritePlan, *, author: str = AUTHOR,
         chosen = {id(item) for item in survivors}
         _prerecord(conn, result, [outcome for outcome in outcomes
                                   if id(outcome["item"]) in chosen])
-        args_path.write_text(render_args(survivors, kind=plan.kind),
-                             encoding="utf-8", newline="\n")
+        fileops.publish_text(args_path, render_args(survivors, kind=plan.kind), durable=True)
         code, output = _run(config, args_path, files=len(survivors))
         result.output = output.strip()
         _verify_after(config, survivors, outcomes, kind=plan.kind)
@@ -1017,6 +1021,7 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
     result = RollbackResult(batch_id=batch_id)
     untouched: list[int] = []
     targets: list[dict] = []
+    recovery: list[dict] = []
     #: Строки `planned`, отличающиеся от снятой до записи суммы. Отличие само по
     #: себе не доказывает, что файл изменил ExifTool: за то же время реплика
     #: могла подменить файл целиком, и откат записал бы прежние теги поверх
@@ -1053,6 +1058,9 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
         if digest in (item["rollback_retry_sha256"], item["sha256_after"]):
             pass
         elif item["rollback_attempted_at"]:
+            if item["rollback_retry_sha256"] is None:
+                recovery.append(item)
+                continue
             result.refused.append({
                 "rel_path": item["rel_path"],
                 "reason": "файл изменился после попытки отката — повтор "
@@ -1067,6 +1075,30 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
                           "поверх чужой работы"})
             continue
         targets.append(item)
+
+    if recovery:
+        need_tags = [item["path"] for item in recovery
+                     if item["current_digest"] != item["sha256_before"]]
+        records = (_read_tags(config.exiftool_path, need_tags,
+                              workers=config.processing.io_workers) if need_tags else {})
+        recovered = []
+        for item in recovery:
+            try:
+                digest, _, identity, _ = gate.digest(item["rel_path"])
+                if digest != item["current_digest"] or identity != item["identity"]:
+                    raise archivegate.UnsafePath("состояние файла изменилось при проверке")
+                if digest != item["sha256_before"]:
+                    record = records.get(paths.path_key(item["path"]))
+                    problem = _tags_match(record, _rollback_expectation(item))
+                    if problem is not None:
+                        raise ExifWriteError(
+                            f"после попытки отката прежние теги не подтверждены: {problem}")
+                recovered.append((item, digest))
+            except (OSError, archivegate.UnsafePath, ExifWriteError) as exc:
+                result.refused.append({"rel_path": item["rel_path"], "reason": str(exc)})
+        with conn:
+            for item, digest in recovered:
+                _record_rolled_back(conn, result, item, digest, now=utcnow(), author=author)
 
     if suspect:
         # Признак «файл изменил именно ExifTool» — обещанные теги на месте. Не
@@ -1114,8 +1146,7 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
         return result
 
     args_path = args_dir(config) / f"exif-rollback-{batch_id[:8]}.args"
-    args_path.write_text(render_rollback_args(targets), encoding="utf-8",
-                         newline="\n")
+    fileops.publish_text(args_path, render_rollback_args(targets), durable=True)
     # Попытка фиксируется до запуска: при аварии журнал отличает начатый
     # откат от файла, который приложение вообще не собиралось трогать.
     conn.execute("BEGIN IMMEDIATE")
@@ -1166,15 +1197,8 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
         conn.execute("UPDATE exif_write_items SET rollback_retry_sha256 = ? WHERE id = ?",
                      (digest, item_id))
     for item in verified:
-        digest = observed[int(item["id"])]
-        conn.execute(
-            "UPDATE exif_write_items SET status = ?, detail = ?, resolved_at = ? "
-            "WHERE id = ?",
-            (STATUS_ROLLED_BACK, f"откат: sha256 {digest[:12]}", now, item["id"]))
-        audit(conn, action="exif-rollback", object_type="media",
-              object_id=item["media_id"], old_value=item["tags_after"],
-              new_value=item["tags_before"], batch_id=batch_id, author=author)
-        result.restored += 1
+        _record_rolled_back(conn, result, item, observed[int(item["id"])], now=now,
+                            author=author)
     for row in result.mismatched:
         # Статус сохраняется для повторного отката. Без записанной причины
         # её пришлось бы выяснять вручную по копии в `exif-backup`.
@@ -1188,6 +1212,18 @@ def rollback(config, conn, batch_id: str, *, author: str = AUTHOR) -> RollbackRe
         result.output = (output or "").strip() + \
             f"\nExifTool завершился с кодом {code}"
     return result
+
+
+def _record_rolled_back(conn, result: RollbackResult, item: dict, digest: str, *,
+                        now: str, author: str) -> None:
+    conn.execute(
+        "UPDATE exif_write_items SET status = ?, detail = ?, resolved_at = ?, "
+        "rollback_sha256 = ? WHERE id = ?",
+        (STATUS_ROLLED_BACK, f"откат: sha256 {digest[:12]}", now, digest, item["id"]))
+    audit(conn, action="exif-rollback", object_type="media",
+          object_id=item["media_id"], old_value=item["tags_after"],
+          new_value=item["tags_before"], batch_id=result.batch_id, author=author)
+    result.restored += 1
 
 
 def _finish_rollback(conn, result: RollbackResult, untouched: list[int], *, now: str) -> None:

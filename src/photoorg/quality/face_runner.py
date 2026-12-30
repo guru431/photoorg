@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import __version__, db
+from .. import __version__, db, dependencies
 from .. import logging as applog
 from ..config import Config
 from ..media import cache, decode
@@ -278,6 +278,8 @@ class FaceAnalyzer:
                         if self.progress:
                             self.progress(done, total)
             self.counters.scored = rescore(conn)
+            if not self.counters.errors:
+                dependencies.stamp(conn, STAGE, run_id=run_id)
         except KeyboardInterrupt:
             status = "interrupted"
             raise

@@ -7,9 +7,23 @@
 {% import "_grid.html" as ui %}
 {% import "_actions.html" as act %}
 {% import "_faces.html" as fc %}
+{% import "_geo_picker.html" as picker %}
+{% block head %}{{ picker.head(root) }}{% endblock %}
 {% block main %}
+{% if photo_previous or photo_following %}
+{% set context_query = '?from=' ~ (photo_context | urlencode) if photo_context else '' %}
+<nav aria-label="Соседние кадры" data-photo-navigation>
+  {% if photo_previous %}
+  <a rel="prev" href="{{ prefix }}/media/{{ photo_previous.id }}{{ context_query }}">← Предыдущий</a>
+  {% endif %}
+  {% if photo_following %}
+  <a rel="next" href="{{ prefix }}/media/{{ photo_following.id }}{{ context_query }}"
+     {% if photo_following.cache_key %}data-preview="{{ prefix }}/{{ 'preview' if photo_following.preview_state == 'done' else 'thumb' }}/{{ photo_following.id }}"{% endif %}>Следующий →</a>
+  {% endif %}
+</nav>
+{% endif %}
 <div class="card">
-<div>
+<div class="photo-viewer" data-photo-viewer>
   {%- if item.cache_key and item.preview_state == "done" %}
   <img src="{{ prefix }}/preview/{{ item.id }}" alt="">
   {%- elif item.cache_key %}
@@ -29,6 +43,9 @@
 
 {% set effective = (item.effective_at or "")[:19] %}
 <h2>{{ item.rel_path.rsplit("\\", 1)[-1] }}</h2>
+{% if curated_owner %}
+<p>Курируемое событие <a href="{{ prefix }}/curated/{{ curated_owner.id }}">{{ curated_owner.title }}</a></p>
+{% endif %}
 <p>Действующая дата: <b>{{ effective | replace("T", " ") }}</b>
   <span class="muted">({{ item.date_source or "metadata" }})</span></p>
 
@@ -45,11 +62,23 @@
 </form>
 
 {% if overrides %}
-<p class="muted">Коррекций действует:
-  {%- for row in overrides %} #{{ row.id }}
-  {{- " сдвиг" if row.kind == "shift" else " замена" }}
-  {{- " (папка)" if row.scope_type == "folder" }}
-  {{- "," if not loop.last }}{% endfor %}</p>
+<ul class="muted">
+  {% for row in overrides %}
+  <li>
+    Коррекция №{{ row.id }} · {{ "сдвиг" if row.kind == "shift" else "замена" }}
+    {% if row.scope_type == "media" %}
+    <form method="post" action="{{ prefix }}/override/revoke">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="origin" value="{{ current_url }}">
+      <input type="hidden" name="id" value="{{ row.id }}">
+      <button>Отменить коррекцию</button>
+    </form>
+    {% else %}
+      <a href="{{ prefix }}/event?dir={{ row.scope_value | urlencode }}">Коррекция папки</a>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
 {% endif %}
 
 <h2>Теги</h2>
@@ -111,9 +140,8 @@
 <form method="post" action="{{ prefix }}/geo/place-media">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="media" value="{{ item.id }}">
-  <input type="text" name="lat" placeholder="широта" required>
-  <input type="text" name="lon" placeholder="долгота" required>
-  <input type="text" name="radius" placeholder="радиус, м (500)">
+  {{ picker.fields(prefix, root, csrf, picker_tiles, 500,
+                   (location.latitude, location.longitude) if location else none) }}
   <label><input type="checkbox" name="only_without" value="1"
                 {{- " checked" if not location }}> только без координат</label>
   <button>{{ heading }}</button>
@@ -138,27 +166,34 @@
       {%- elif row.suggested_name and row.zone != "unknown" %}
       возможно {{ row.suggested_name }}, сходство
       {{ "%.2f" | format(row.similarity) }} — <i>предположение</i>
+      {%- if row.interval_match %} · есть эталон этого периода{% endif %}
       {%- else %}не опознано{% endif -%}
     </figcaption>
     {%- if row.suggested_name and row.zone != "unknown"
            and row.status not in ("confirmed", "not-in-directory") %}
     <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="origin" value="{{ current_url }}">
       <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
       <input type="hidden" name="person" value="{{ row.suggested_id }}">
       <button name="action" value="confirm">да</button>
       <button name="action" value="reject">нет</button>
     </form>
-    {%- elif row.status is none and people %}
+    {%- elif row.status is none %}
     <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="origin" value="{{ current_url }}">
       <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
-      <select name="person">
-        {%- for person in people %}
+      {%- if row.candidates %}
+      <select name="person" aria-label="Человек">
+        <option value="">— кто это? —</option>
+        {%- for person in row.candidates %}
         <option value="{{ person.id }}">{{ person.name }}</option>
         {%- endfor %}
       </select>
       <button name="action" value="confirm">это он</button>
+      {%- endif %}
+      <button name="action" value="not-in-directory">чужой</button>
     </form>
     {%- endif %}
   </figure>
@@ -191,6 +226,15 @@
   {{ ui.field("Дисперсия лапласиана", "%.1f" | format(quality.laplacian_var)) }}
   {{ ui.field("Доля резких блоков", "%.2f" | format(quality.sharp_blocks)) }}
   {{ ui.field("Доля информативных блоков", "%.2f" | format(quality.informative)) }}
+  {%- if quality.get("peer_score") is not none %}
+  {{ ui.field("Резкость среди сравнимых кадров", "%+.2f" | format(quality.peer_score)) }}
+  {%- endif %}
+  {%- if quality.get("clipped_fraction") is not none %}
+  {{ ui.field("Доля пересвеченных и чёрных пикселей", "%.1f%%" | format(100 * quality.clipped_fraction)) }}
+  {%- endif %}
+  {%- if quality.get("gradient_anisotropy") is not none %}
+  {{ ui.field("Направленность границ", "%.2f" | format(quality.gradient_anisotropy)) }}
+  {%- endif %}
   {%- if quality.get("detail_ratio") is not none %}
   {{ ui.field("Отношение масштабов", "%.1f" | format(quality.detail_ratio)) }}
   {%- endif %}
@@ -310,4 +354,8 @@
                   prefix ~ "/media/" ~ item.id) }}
 </div>
 </div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ root }}/static/media.js" defer></script>
+{{ picker.scripts(root) }}
 {% endblock %}

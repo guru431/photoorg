@@ -33,7 +33,7 @@ from photoorg import trash
 from photoorg.config import load
 from photoorg.web.routes import actions
 
-from ..conftest import Client, link_dir, open_destructive, serve
+from ..conftest import Client, link_dir, open_destructive, run_crash_child, serve
 
 FOLDER = Path("2020") / "Поездка (лето) & дача"
 
@@ -931,6 +931,54 @@ def test_a_file_moved_without_its_row_is_still_restorable(indexed, conn):
 
     result = trash.restore(indexed, conn, batch.batch_id)
     assert result.restored and not stored.is_file()
+
+
+@pytest.mark.chaos
+@pytest.mark.parametrize("operation", ["send", "restore", "purge"])
+def test_trash_recovers_after_a_process_dies_at_the_filesystem_boundary(
+        indexed, conn, archive_dir, project_dir, operation):
+    source = archive_dir / FOLDER / "solo-1.jpg"
+    expected = digest_of(source)
+    media_id = media_id_of(conn, source.name)
+    batch = None if operation == "send" else trash.send(indexed, conn, [media_id])
+    script = """
+import os
+import sys
+from pathlib import Path
+from photoorg import db, fileops, locking, purge, trash
+from photoorg.config import load
+root, step, media_id, batch_id = sys.argv[1:]
+config = load(Path(root) / 'config.toml', project_root=Path(root))
+def after(effect):
+    def die(*args, **kwargs):
+        assert effect(*args, **kwargs) is None
+        os._exit(79)
+    return die
+fileops.move = after(fileops.move)
+purge.remove_file = after(purge.remove_file)
+with locking.WriterLock(config.storage.lock_file):
+    handle = db.connect(config.storage.database)
+    if step == 'send':
+        trash.send(config, handle, [int(media_id)])
+    elif step == 'restore':
+        trash.restore(config, handle, batch_id)
+    else:
+        trash.purge(config, handle, [batch_id])
+"""
+    run_crash_child(script, str(project_dir), operation, str(media_id),
+                    batch.batch_id if batch else "")
+    batch_id = batch.batch_id if batch else trash.batches(conn)[0]["batch_id"]
+    if operation == "purge":
+        outcome = trash.purge(indexed, conn, [batch_id])
+        assert outcome.ok and outcome.purged == 1
+        assert not source.exists()
+        assert trash.batch_of(conn, batch_id)["purged_at"]
+    else:
+        outcome = trash.restore(indexed, conn, batch_id)
+        assert len(outcome.restored) == 1 and not outcome.failed
+        assert digest_of(source) == expected
+        assert state_of(conn, media_id) == "indexed"
+    assert db.integrity(conn) == (True, [])
 
 
 def test_a_record_failure_preserves_the_original_send_interruption(

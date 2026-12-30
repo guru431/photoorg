@@ -31,18 +31,19 @@ def conn(monkeypatch):
     handle.close()
 
 
-def _replace_suggestions(conn, run_id, counters, **kwargs):
-    conn.execute("DELETE FROM face_suggestions")
-    conn.execute("INSERT INTO face_suggestions (face_id, analysis_run_id, zone, "
-                 "created_at) VALUES (1, ?, 'unknown', 'fixed')", (run_id,))
+def _suggestions(conn, run_id, counters, **kwargs):
+    return [(1, run_id, None, None, None, 0, "unknown", None, None, "fixed", 0)]
 
 
 def test_ctrl_c_rolls_back_the_partial_suggestions(config, conn, monkeypatch):
-    def interrupted(*args, **kwargs):
-        _replace_suggestions(*args, **kwargs)
+    store = suggest._store_suggestions
+
+    def interrupted(handle, rows):
+        store(handle, rows)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(suggest, "suggest_faces", interrupted)
+    monkeypatch.setattr(suggest, "_suggestion_rows", _suggestions)
+    monkeypatch.setattr(suggest, "_store_suggestions", interrupted)
     with pytest.raises(KeyboardInterrupt):
         suggest.run(config, conn)
 
@@ -57,7 +58,7 @@ def test_validation_failure_preserves_the_completed_write(config, conn, monkeypa
     def failed_validation(handle):
         raise RuntimeError("measurement failed")
 
-    monkeypatch.setattr(suggest, "suggest_faces", _replace_suggestions)
+    monkeypatch.setattr(suggest, "_suggestion_rows", _suggestions)
     monkeypatch.setattr(suggest, "validate", failed_validation)
     with pytest.raises(RuntimeError, match="measurement failed"):
         suggest.run(config, conn)

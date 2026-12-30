@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_faces.html" as fc %}
+{% import "_grid.html" as ui %}
 {% block main %}
 <h2>Очередь лиц</h2>
 <p><a href="{{ prefix }}/faces/deferred">Отложенные лица ({{ deferred }})</a> ·
@@ -83,6 +84,7 @@ photoorg faces suggest</pre>
     {%- set hint = item.suggested_id or item.cluster_person_id %}
     <form method="post" action="{{ prefix }}/face/label" style="margin:2px 0">
       <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="origin" value="{{ current_url }}">
       <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
       {%- if people %}
       <select name="person">
@@ -104,6 +106,7 @@ photoorg faces suggest</pre>
     <details><summary>Отложить</summary>
       <form method="post" action="{{ prefix }}/face/defer">
         <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="origin" value="{{ current_url }}">
         <input type="hidden" name="face" value="{{ item.face_id }}|{{ item | face_snapshot }}">
         <input name="reason" maxlength="1000" placeholder="причина (необязательно)" aria-label="Причина отсрочки">
         <label>Вернуть в очередь (UTC) <input type="date" name="until"></label>
@@ -118,4 +121,5 @@ photoorg faces suggest</pre>
   <a href="{{ root }}/people">Люди</a>.</p>
 {% endif %}
 {% endif %}
+{{ ui.cursor_pager(prefix ~ "/faces/queue", "bin=" ~ quality_bin if quality_bin else "", previous, following) }}
 {% endblock %}

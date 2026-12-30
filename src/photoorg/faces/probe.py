@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import uuid
 from dataclasses import dataclass, field
+from heapq import nlargest
 
 import numpy as np
 
@@ -36,6 +37,7 @@ LIMIT = 200
 #: Потолок загружаемого файла. Тридцати мегабайт хватает любому JPEG с
 #: телефона или зеркалки; всё, что больше, — это не фотография знакомого.
 MAX_UPLOAD = 30 * 1024 * 1024
+SCORE_BATCH = 2048
 
 
 @dataclass
@@ -65,52 +67,74 @@ def search(config: Config, conn, vector: np.ndarray, *, limit: int = LIMIT,
            exclude: int | None = None) -> list[dict]:
     """Вектор → самые похожие лица архива, от большего сходства к меньшему.
 
-    Полный перебор: 113 117 векторов по 512 чисел — это одно умножение матрицы
-    на вектор, десятки миллисекунд. Приблизительный поиск здесь не нужен ровно
-    по той же причине, по которой он не нужен кластеризации.
+    Читает согласованный снимок небольшими блоками. Результат не оставляет
+    полной копии эмбеддингов в памяти или на диске после запроса.
     """
-    matrix = embcache.load(conn, config.storage.cache)
-    if not len(matrix):
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        return _search_snapshot(config, conn, vector, limit=limit, exclude=exclude, use_cache=owned)
+    finally:
+        if owned:
+            conn.rollback()
+
+
+def _search_snapshot(config: Config, conn, vector: np.ndarray, *, limit: int,
+                     exclude: int | None, use_cache: bool) -> list[dict]:
+    probe = np.asarray(vector, dtype=np.float32).reshape(-1)
+    limit = min(limit, LIMIT)
+    if limit <= 0:
         return []
 
-    probe = np.asarray(vector, dtype=np.float32).reshape(-1)
-    if probe.shape[0] != matrix.vectors.shape[1]:
-        raise ReviewError(
-            f"вектор длиной {probe.shape[0]} несопоставим с архивом "
-            f"({matrix.vectors.shape[1]}): эмбеддинги посчитаны другой моделью")
+    def scores():
+        query = conn.execute(
+            "SELECT face_id, dim, preprocessing_id, model_sha256, vector "
+            "FROM face_embeddings ORDER BY face_id")
+        model = None
+        while rows := query.fetchmany(SCORE_BATCH):
+            vectors = np.empty((len(rows), len(probe)), dtype=np.float32)
+            for index, row in enumerate(rows):
+                signature = row["preprocessing_id"], row["model_sha256"]
+                if model is not None and signature != model:
+                    raise ReviewError("в архиве разные модели лиц. Пересчитайте эмбеддинги одной моделью")
+                model = signature
+                embedding = np.frombuffer(row["vector"], dtype=np.float32)
+                if embedding.size != row["dim"] or embedding.size != len(probe):
+                    raise ReviewError("вектор образца несовместим с эмбеддингами архива")
+                vectors[index] = embedding
+            for row, similarity in zip(rows, vectors @ probe):
+                if row["face_id"] != exclude:
+                    yield float(similarity), -int(row["face_id"])
 
-    similarity = matrix.vectors @ probe
-    if exclude is not None:
-        similarity[matrix.face_ids == exclude] = -2.0
-    count = min(limit, similarity.shape[0])
-    top = np.argpartition(-similarity, count - 1)[:count]
-    order = np.lexsort((matrix.face_ids[top], -similarity[top]))
-    chosen = top[order]
-
-    face_ids = [int(matrix.face_ids[position]) for position in chosen]
-    scores = {face_id: float(similarity[position])
-              for face_id, position in zip(face_ids, chosen)}
-    query = MATCH_QUERY.format(placeholders=",".join("?" * len(face_ids)))
-    rows = {int(row["face_id"]): dict(row) for row in conn.execute(query, face_ids)}
-
-    result = []
-    for face_id in face_ids:
-        row = rows.get(face_id)
-        if row is None:
-            continue          # лицо исчезло между матрицей и базой — не показываем
-        row["similarity"] = scores[face_id]
-        result.append(row)
-    return result
+    top = (embcache.cached_top(conn, config.storage.cache, probe, exclude=exclude, limit=limit)
+           if use_cache else None)
+    if top is None:
+        top = nlargest(limit, scores())
+    if not top:
+        return []
+    face_ids = [-index for _, index in top]
+    sql = MATCH_QUERY.format(placeholders=",".join("?" * len(face_ids)))
+    details = {int(row["face_id"]): dict(row) for row in conn.execute(sql, face_ids)}
+    return [dict(details[-index], similarity=similarity)
+            for similarity, index in top if -index in details]
 
 
 def similar_to(config: Config, conn, face_id: int, *, limit: int = LIMIT) -> list[dict]:
     """Похожие на лицо, которое уже есть в архиве. Модель для этого не нужна."""
-    row = conn.execute("SELECT vector FROM face_embeddings WHERE face_id = ?",
-                       (face_id,)).fetchone()
-    if row is None:
-        raise ReviewError(f"у лица {face_id} нет эмбеддинга: сравнивать нечем")
-    vector = np.frombuffer(row["vector"], dtype=np.float32)
-    return search(config, conn, vector, limit=limit, exclude=face_id)
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        row = conn.execute("SELECT vector FROM face_embeddings WHERE face_id = ?",
+                           (face_id,)).fetchone()
+        if row is None:
+            raise ReviewError(f"у лица {face_id} нет эмбеддинга: сравнивать нечем")
+        vector = np.frombuffer(row["vector"], dtype=np.float32)
+        return _search_snapshot(config, conn, vector, limit=limit, exclude=face_id, use_cache=owned)
+    finally:
+        if owned:
+            conn.rollback()
 
 
 def from_image(config: Config, conn, data: bytes, *, limit: int = LIMIT,

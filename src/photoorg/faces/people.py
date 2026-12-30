@@ -69,23 +69,32 @@ def add_person(conn, name: str, *, alias: str | None = None,
     handle, owned = directory_mod.resolve(conn, directory)
     try:
         try:
-            person_id = directory_mod.add_person(
-                handle, name, alias=alias, birth_year=birth_year, notes=notes)
+            with directory_mod.write_transaction(handle):
+                person_id = directory_mod.add_person(
+                    handle, name, alias=alias, birth_year=birth_year, notes=notes)
         except directory_mod.DirectoryError as exc:
             raise ReviewError(str(exc)) from exc
         directory_mod.project(handle, conn)
-        handle.commit()
     finally:
         if owned:
             handle.close()
 
+    note_added(conn, person_id, author=author)
+    return person_id
+
+
+def note_added(conn, person_id: int, *, author: str = AUTHOR) -> None:
     row = person(conn, person_id)
+    if row is None or conn.execute(
+        "SELECT 1 FROM audit_log WHERE action = 'person-add' AND object_type = 'person' "
+        "AND object_id = ?", (person_id,),
+    ).fetchone():
+        return
     # В журнал идёт псевдоним, а не имя: `audit_log` переживает удаление
     # человека, и имя в нём означало бы, что «полное удаление» неполно.
     audit(conn, action="person-add", object_type="person", object_id=person_id,
-          old_value=None, new_value=(row or {}).get("alias"),
+          old_value=None, new_value=row["alias"],
           batch_id=uuid.uuid4().hex, author=author)
-    return person_id
 
 
 def list_people(conn) -> list[dict]:
@@ -127,11 +136,11 @@ def set_threshold_delta(conn, person_id: int, delta: float, *,
     handle, owned = directory_mod.resolve(conn, directory)
     try:
         try:
-            directory_mod.update_person(handle, person_id, threshold_delta=float(delta))
+            with directory_mod.write_transaction(handle):
+                directory_mod.update_person(handle, person_id, threshold_delta=float(delta))
         except directory_mod.DirectoryError as exc:
             raise ReviewError(str(exc)) from exc
         directory_mod.project(handle, conn)
-        handle.commit()
     finally:
         if owned:
             handle.close()
@@ -307,10 +316,14 @@ def confirm(conn, face_id: int, person_id: int, *, source: str = identity.SOURCE
 
 
 def reject(conn, face_id: int, person_id: int, *, author: str = AUTHOR,
-           batch_id: str | None = None) -> int:
+           batch_id: str | None = None, refresh: bool = True) -> int:
     """Подавляет предложения по этому человеку, сохраняя общую отметку «не из справочника»."""
     face = face_row(conn, face_id)
     batch_id = batch_id or uuid.uuid4().hex
+    key = identity.geom_key(face["bbox_x"], face["bbox_y"],
+                            face["bbox_w"], face["bbox_h"])
+    _drop_conflicting(conn, face, key, batch_id=batch_id, author=author,
+                      condition="person_key = ? AND geom_key <> ?", params=(person_id, key))
     assignment_id = _upsert(
         conn, face=face, person_id=person_id, status=identity.STATUS_REJECTED,
         source=identity.SOURCE_MANUAL, similarity=None, margin=None,
@@ -318,6 +331,8 @@ def reject(conn, face_id: int, person_id: int, *, author: str = AUTHOR,
         batch_id=batch_id, author=author)
     audit(conn, action="face-reject", object_type="face", object_id=face_id,
           old_value=str(person_id), new_value=None, batch_id=batch_id, author=author)
+    if refresh:
+        refresh_cluster_hints(conn, [face_id])
     return assignment_id
 
 
@@ -441,11 +456,11 @@ def undo_batch(conn, batch_id: str, *, author: str = AUTHOR) -> int:
     keys = {(entry["media_id"], entry["geom_key"], entry["person_key"])
             for entry in entries}
     media_ids = sorted({entry["media_id"] for entry in entries})
-    placeholders = ",".join("?" * len(media_ids))
     later = conn.execute(
         "SELECT media_id, geom_key, person_key FROM face_assignment_undo "
-        f"WHERE id > ? AND media_id IN ({placeholders})",
-        (max(entry["id"] for entry in entries), *media_ids))
+        "WHERE id > ? AND media_id IN (SELECT media_id FROM face_assignment_undo "
+        "WHERE batch_id = ?)",
+        (max(entry["id"] for entry in entries), batch_id))
     for row in later:
         if (row["media_id"], row["geom_key"], row["person_key"]) in keys:
             raise ReviewError(
@@ -470,17 +485,21 @@ def undo_batch(conn, batch_id: str, *, author: str = AUTHOR) -> int:
     # (FINDINGS, 2026-08-15).
     # Номер детекции из журнала мог уже получить другой кадр. Отмена возвращает
     # решение по его устойчивому якорю, а не по историческому SQLite rowid.
+    anchors_by_media: dict[int, set[str]] = {}
+    for entry in before.values():
+        if entry is not None and entry["face_id"] is not None:
+            anchors_by_media.setdefault(entry["media_id"], set()).add(entry["geom_key"])
     linked = {}
     for media_id in media_ids:
+        anchors = sorted(anchors_by_media.get(media_id, ()))
+        if not anchors:
+            continue
         detections = [dict(row) for row in conn.execute(
             "SELECT * FROM face_detections WHERE media_id=?", (media_id,))]
         for row in detections:
             row["geom_key"] = identity.geom_key(*(row[name] for name in
                 ("bbox_x", "bbox_y", "bbox_w", "bbox_h")))
         labels = []
-        anchors = sorted({entry["geom_key"] for entry in before.values()
-                          if entry is not None and entry["face_id"] is not None
-                          and entry["media_id"] == media_id})
         for index, key in enumerate(anchors):
             box = identity.box_of_key(key)
             if box is not None:
@@ -601,18 +620,13 @@ def forget(conn, person_id: int, *, purge: bool = False,
                 crops += int(cache.remove(crops_root, face["crop_key"]))
                 if cache.exists(crops_root, face["crop_key"]):
                     raise ReviewError("вырезка лица осталась после удаления")
-        if faces:
-            placeholders = ",".join("?" * len(faces))
-            conn.execute(
-                f"UPDATE face_detections SET crop_key = NULL WHERE id IN ({placeholders})",
-                [face["id"] for face in faces])
-            # Возраст и пол — производные от биометрии этого человека, и уходят
-            # вместе с ней. Каскад по face_detections сюда не доходит: строки
-            # детекции остаются, обезличенные, а вот оценка «женщина, 34 года»
-            # на конкретном кадре обезличенной не является.
-            attributes = conn.execute(
-                f"DELETE FROM face_attributes WHERE face_id IN ({placeholders})",
-                [face["id"] for face in faces]).rowcount or 0
+        confirmed = "SELECT face_id FROM face_assignments WHERE person_id = ? AND status = 'confirmed'"
+        conn.execute(f"UPDATE face_detections SET crop_key = NULL WHERE id IN ({confirmed})",
+                     (person_id,))
+        # Возраст и пол — производные от биометрии; детекции остаются обезличенными.
+        attributes = conn.execute(
+            f"DELETE FROM face_attributes WHERE face_id IN ({confirmed})", (person_id,)
+        ).rowcount
         if cache_root is not None:
             # Матрица эмбеддингов на диске содержит те же векторы. Удалить их из
             # базы и оставить копию в кэше значило бы объявить биометрию

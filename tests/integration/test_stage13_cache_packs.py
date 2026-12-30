@@ -7,8 +7,7 @@
 
 * объект удаляется с шары только после того, как индекс зафиксировал его в
   контейнере; промежуточное «и в контейнере, и россыпью» безвредно;
-* чтение смотрит россыпь первой — во время постепенной миграции интерфейс не
-  должен показывать серые прямоугольники;
+* пофайловое чтение остаётся доступным во время постепенной миграции;
 * удаление не переписывает контейнер: убирается строка индекса, место
   возвращает компактирование;
 * контейнер, разошедшийся с индексом по длине, к дописыванию не допускается.
@@ -250,6 +249,50 @@ def test_packing_finishes_a_deletion_that_never_reached_the_loose_file(store, lo
     assert result["packed"] == 4
     assert store.read(KIND, key_of(1)) is None
     assert not (loose / "01" / "00000001.jpg").exists()
+
+
+def test_pack_read_reopens_a_failed_handle_without_restarting(store, monkeypatch):
+    key = "aa/1.jpg"
+    data = b"fixture"
+    store.add_many(KIND, [(key, data)])
+    assert store.read(KIND, key) == data
+    _, previous = next(iter(store._handles.items()))
+    operation = "pread" if hasattr(os, "pread") else "read"
+    original = getattr(os, operation)
+    calls = 0
+
+    def broken_once(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("temporarily disconnected")
+        return original(*args)
+
+    monkeypatch.setattr(os, operation, broken_once)
+    assert store.read(KIND, key) == data and calls == 2
+    assert next(iter(store._handles.values())) is not previous
+
+
+def test_a_committed_index_reader_skips_uncommitted_removals(store):
+    key = "aa/1.jpg"
+    store.add_many(KIND, [(key, b"fixture")])
+    store._conn.execute("DELETE FROM pack_objects WHERE kind = ? AND key = ?", (KIND, key))
+    try:
+        assert store.has(KIND, key)
+        assert store.read(KIND, key) == b"fixture"
+    finally:
+        store._conn.rollback()
+
+
+@pytest.mark.parametrize("offset,length", [(-1, 1), (0, -1), (0, 17 * 1024 * 1024)])
+def test_invalid_object_ranges_are_rejected(store, offset, length):
+    key = "aa/1.jpg"
+    store.add_many(KIND, [(key, b"fixture")])
+    with store._conn:
+        store._conn.execute("UPDATE pack_objects SET offset = ?, length = ?",
+                            (offset, length))
+    assert store.read(KIND, key) is None
+    assert not store.fsck()["ok"]
 
 
 def test_a_new_object_under_a_buried_key_is_packed(store, loose):

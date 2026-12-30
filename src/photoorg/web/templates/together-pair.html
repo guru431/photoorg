@@ -19,16 +19,7 @@
     <td>{{ row.media }}</td>
     <td>{{ row.events }}</td>
     <td>
-      {# У кадров без действующей даты года нет, и ссылка «за год» вела бы в
-         пустую галерею — вместо неё честное объяснение. #}
-      {% if row.year %}
-      <a href="{{ prefix }}/gallery?person={{ first_id }}&year={{ row.year }}">{{
-        names[first_id] }}</a>,
-      <a href="{{ prefix }}/gallery?person={{ second_id }}&year={{ row.year }}">{{
-        names[second_id] }}</a>
-      {% else %}
-      <span class="muted">действующей даты нет — год неизвестен</span>
-      {% endif %}
+      <a href="{{ prefix }}/gallery?person={{ first_id }}&amp;person={{ second_id }}&amp;year={{ row.year or 'undated' }}">Общие кадры</a>
     </td>
   </tr>
   {% endfor %}

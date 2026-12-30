@@ -55,14 +55,15 @@ def _health(root, key: str | None, expected_size: int | None = None) -> str:
 
 
 def _thumbnail_health(root, key: str | None, expected_size: int | None = None) -> str:
-    health = _health(root, key, expected_size)
     store = cache.store(root)
-    if health == "ok" and key and store is not None and store.has(cache.KIND_THUMBNAILS, key):
+    if key and store is not None and store.has(cache.KIND_THUMBNAILS, key):
         # Обрыв после публикации россыпи, но до снятия битой строки индекса,
         # тоже виден следующему запуску и не оставляет вечный битый диапазон.
-        if _health_data(store.read(cache.KIND_THUMBNAILS, key), expected_size) != "ok":
+        packed = _health_data(store.read(cache.KIND_THUMBNAILS, key), expected_size)
+        if packed != "ok" and _health_data(cache.read_loose(root, key), expected_size) == "ok":
             return "packed-corrupt"
-    return health
+        return packed
+    return _health(root, key, expected_size)
 
 
 def plan(config, conn, media_ids: list[int]) -> list[RepairItem]:
@@ -164,12 +165,6 @@ def apply(config, conn, items: list[RepairItem]) -> list[RepairItem]:
                 if current.thumbnail != "ok":
                     root = cache.thumbnails_root(config.storage.cache)
                     sizes["thumbnail"] = cache.write(root, key, rendered.thumbnail)
-                    store = cache.store(root)
-                    if store is not None and store.has(cache.KIND_THUMBNAILS, key):
-                        # Целая россыпь уже опубликована. Убирается только битая
-                        # строка контейнера, чтобы следующая упаковка взяла замену.
-                        store.drop(cache.KIND_THUMBNAILS, key)
-                        store.untomb(cache.KIND_THUMBNAILS, key)
                 if current.preview not in ("ok", "not-configured"):
                     sizes["preview"] = cache.write(config.storage.previews, key, rendered.preview)
                     cache.cancel_deletion(conn, cache.KIND_PREVIEWS,

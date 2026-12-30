@@ -18,6 +18,7 @@ r"""Материальные результаты: лента, метки и м�
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import json
 import os
@@ -139,7 +140,19 @@ DEFAULT_OUTPUTS = {
     "labels.json": "labels",
     "duplicates.csv": "duplicates",
     "candidates-to-drop.csv": "candidates",
+    "recovery-bundle.jsonl": "recovery",
 }
+OUTPUT_PATTERNS = {
+    "story-*.html": "story-html", "story-*.pdf": "story-pdf",
+    "exif-sidecar-*": "exif-sidecar", "exiftool-*.args": "exiftool",
+    "*.manifest.json": "manifest", "*.age": "recovery-encrypted",
+}
+
+
+def release_kind(path: Path) -> str:
+    if path.name in DEFAULT_OUTPUTS:
+        return DEFAULT_OUTPUTS[path.name]
+    return next((kind for pattern, kind in OUTPUT_PATTERNS.items() if path.match(pattern)), "")
 
 
 def manifest_path(config) -> Path:
@@ -156,7 +169,8 @@ def released_files(config) -> list[Path]:
     root = Path(config.storage.exports)
     if not root.is_dir():
         return []
-    return sorted(root / name for name in DEFAULT_OUTPUTS if (root / name).is_file())
+    return sorted(path for path in root.iterdir()
+                  if release_kind(path) and (path.is_file() or path.is_dir()))
 
 
 def _append_release(config, record: dict) -> None:
@@ -168,16 +182,42 @@ def _append_release(config, record: dict) -> None:
         os.fsync(handle.fileno())
 
 
-def _publish_release(config, target: Path, write, *, kind: str,
-                     gps_precision: int, zones_version: str,
-                     encoding: str = "utf-8-sig") -> Path:
+def people_revision(conn) -> int:
+    return conn.execute(
+        "SELECT revision FROM dependency_input_revisions WHERE input = 'people'").fetchone()[0]
+
+
+def release_policy(conn) -> dict:
+    from .geo import zones  # noqa: PLC0415
+
+    return {"zones_version": zones.policy_version(zone_rules(conn)),
+            "people_revision": people_revision(conn)}
+
+
+def record_release(config, target: Path, *, kind: str, zones_version: str,
+                   gps_precision: int = 0, people_revision: int | None = None,
+                   sha256: str | None = None) -> None:
     record = {"kind": kind, "path": str(target.resolve()), "archive_id": config.archive_id,
               "gps_precision": gps_precision, "zones_version": zones_version,
-              "released_at": datetime.now().isoformat(timespec="seconds")}
+              "released_at": datetime.now().isoformat(timespec="seconds"),
+              "state": "complete" if sha256 else "pending"}
+    if people_revision is not None:
+        record["people_revision"] = people_revision
+    if sha256:
+        record["sha256"] = sha256
+    _append_release(config, record)
+
+
+@contextmanager
+def publishing_release(config, target: Path, *, kind: str, gps_precision: int = 0,
+                       zones_version: str, people_revision: int | None = None,
+                       encoding: str = "utf-8-sig"):
+    policy = {"kind": kind, "gps_precision": gps_precision, "zones_version": zones_version,
+              "people_revision": people_revision}
     # Намерение сохраняет путь даже при обрыве записи выпуска с нестандартным
     # именем. Контрольная сумма берётся у нашей временной копии: соседний выпуск
     # может заменить файл сразу после os.replace.
-    _append_release(config, {**record, "state": "pending"})
+    record_release(config, target, **policy)
     digest = ""
 
     def checksum(temporary: str) -> None:
@@ -185,9 +225,14 @@ def _publish_release(config, target: Path, write, *, kind: str,
         digest, _ = fileops.sha256_of(temporary)
 
     with fileops.publishing(target, encoding=encoding, newline="",
-                            before_replace=checksum) as handle:
+                            before_replace=checksum, durable=True) as handle:
+        yield handle
+    record_release(config, target, **policy, sha256=digest)
+
+
+def _publish_release(config, target: Path, write, **policy) -> Path:
+    with publishing_release(config, target, **policy) as handle:
         write(handle)
-    _append_release(config, {**record, "state": "complete", "sha256": digest})
     return target
 
 
@@ -222,19 +267,20 @@ def timeline(config, conn, path: Path | None = None, *,
                 "region": row["region"], "country": row["country"]})
             labels = zones_mod.visible_labels(place_zone, labels)
             precision = zones_mod.output_precision(zone, gps_precision)
+            safe = fileops.spreadsheet_text
             writer.writerow([
-                row["id"], row["rel_path"], row["taken_at"] or "", row["date_source"],
-                _event_name(row["rel_path"], names),
-                ", ".join(people.get(row["id"], [])),
-                labels["place"] or "", row["place_status"] or "",
-                labels["city"] or "", labels["region"] or "",
-                labels["country"] or "",
+                row["id"], safe(row["rel_path"]), row["taken_at"] or "", row["date_source"],
+                safe(_event_name(row["rel_path"], names)),
+                safe(", ".join(people.get(row["id"], []))),
+                safe(labels["place"] or ""), row["place_status"] or "",
+                safe(labels["city"] or ""), safe(labels["region"] or ""),
+                safe(labels["country"] or ""),
                 _text(latitude, precision),
                 _text(longitude, precision),
                 zone.policy if zone is not None else "",
                 row["gps_source"] or "",
                 f'{row["accuracy_m"]:.0f}' if row["accuracy_m"] is not None else "",
-                camera, row["width"] or "", row["height"] or "",
+                safe(camera), row["width"] or "", row["height"] or "",
                 f'{row["sharpness"]:.3f}' if row["sharpness"] is not None else "",
                 row["series_id"] or "",
                 "1" if row["series_id"] and row["id"] == row["best_media_id"] else "",
@@ -243,7 +289,8 @@ def timeline(config, conn, path: Path | None = None, *,
 
     return _publish_release(config, target, write, kind="timeline",
                             gps_precision=gps_precision,
-                            zones_version=zones_mod.policy_version(rules))
+                            zones_version=zones_mod.policy_version(rules),
+                            people_revision=people_revision(conn))
 
 
 def timeline_share(config, conn, path: Path | None = None, *, date_detail: str = "month",
@@ -289,7 +336,8 @@ def timeline_share(config, conn, path: Path | None = None, *, date_detail: str =
 
     return _publish_release(config, target, write, kind="timeline-share",
                             gps_precision=gps_precision,
-                            zones_version=zones_mod.policy_version(rules))
+                            zones_version=zones_mod.policy_version(rules),
+                            people_revision=people_revision(conn))
 
 
 def labels(config, conn, path: Path | None = None, *,
@@ -391,6 +439,7 @@ def labels(config, conn, path: Path | None = None, *,
     return _publish_release(
         config, target, lambda handle: json.dump(payload, handle, ensure_ascii=False, indent=1),
         kind="labels", gps_precision=gps_precision, zones_version=zones_mod.policy_version(rules),
+        people_revision=people_revision(conn),
         encoding="utf-8")
 
 
@@ -418,14 +467,15 @@ def places(config, conn, path: Path | None = None, *,
                 "name": row["name"], "city": row["city"],
                 "region": row["region"], "country": row["country"]})
             precision = zones_mod.output_precision(zone, gps_precision)
+            safe = fileops.spreadsheet_text
             writer.writerow([
-                row["id"], labels["name"] or "", row["name_source"], row["kind"],
+                row["id"], safe(labels["name"] or ""), row["name_source"], row["kind"],
                 _text(latitude, precision),
                 _text(longitude, precision),
                 zone.policy if zone is not None else "",
                 f'{row["radius_m"]:.0f}', row["member_count"],
-                labels["city"] or "", labels["region"] or "",
-                labels["country"] or "", row["active"],
+                safe(labels["city"] or ""), safe(labels["region"] or ""),
+                safe(labels["country"] or ""), row["active"],
                 row["merged_into"] or ""])
 
     return _publish_release(config, target, write, kind="places",

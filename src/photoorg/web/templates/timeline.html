@@ -16,8 +16,8 @@
   Всего в индексе {{ stats.indexed }} файлов, миниатюр {{ stats.derivatives }},
   ручных коррекций даты {{ stats.overrides }}.
 </p>
-{% if undated %}
-<p class="muted">Без даты: {{ undated }}.</p>
 {% endif %}
+{% if undated %}
+<p><a href="{{ prefix }}/gallery?year=undated">Без даты: {{ undated }}</a></p>
 {% endif %}
 {% endblock %}

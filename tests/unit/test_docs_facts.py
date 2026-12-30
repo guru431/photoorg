@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import re
+import shlex
+import tomllib
 from pathlib import Path
 
 import pytest
+
+from photoorg.cli import build_parser
+from photoorg.config import CONFIG_KEYS, check_keys
+from photoorg.workspace import ENTRY_KEYS, WORKSPACE_KEYS
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -49,6 +55,45 @@ def test_documents_do_not_link_to_files_that_no_longer_exist():
             if not (ROOT / match.group(1)).exists():
                 missing.append(f"{path.relative_to(ROOT)} → {match.group(1)}")
     assert missing == [], missing
+
+
+def test_example_toml_follows_the_config_schema():
+    check_keys(tomllib.loads(read("config.example.toml")), CONFIG_KEYS, "config.example.toml")
+    workspace = tomllib.loads(read("photoorg.example.toml"))
+    check_keys(workspace, WORKSPACE_KEYS, "photoorg.example.toml")
+    for entry in workspace["archive"]:
+        check_keys(entry, ENTRY_KEYS, "photoorg.example.toml [[archive]]")
+
+
+def test_every_declared_dependency_has_a_license_entry():
+    project = tomllib.loads(read("pyproject.toml"))["project"]
+    requirements = [*project["dependencies"], *(
+        entry for group in project["optional-dependencies"].values() for entry in group)]
+    documented = set(re.findall(r"^\|\s*([a-z0-9-]+)\b", read("docs/licenses.md").lower(), re.M))
+    expected = {re.match(r"[\w-]+", item).group().lower() for item in requirements}
+    assert expected <= documented
+
+
+@pytest.mark.parametrize("name", ["docs/operations.md", "deploy/README.md",
+                                  "scripts/acceptance_drill.py"])
+def test_operational_cli_examples_are_accepted_by_the_parser(name):
+    parser = build_parser()
+    text = read(name).replace("\\\n", " ")
+    # Whole executable examples, including argument values and required flags.
+    commands = re.findall(r"^\s*(?:\S+/)?photoorg ([^\n`]+)\s*$", text, re.M)
+    assert commands
+    for line in commands:
+        body = re.split(r"\s{2,}(?=[А-Яа-яЁё→])", line, maxsplit=1)[0]
+        for command in body.split(" && photoorg "):
+            example = re.sub(r"\[(--[^\]]+)\]", r"\1", command)
+            example = re.sub(r"<[^>]+>|(?<!\S)N(?!\S)", "3", example)
+            parts = shlex.split(example, comments=True)
+            if not parts or parts[0] == "acceptance" or "..." in parts:
+                continue
+            try:
+                parser.parse_args(parts)
+            except SystemExit as exc:
+                pytest.fail(f"{name}: photoorg {command.strip()} (код {exc.code})")
 
 
 #: Документы, в которых названы команды запуска тестов. Каждая такая команда —

@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -109,6 +111,20 @@ def test_an_unreadable_tile_stops_the_build(tmp_path, cache):
         tilepack.build(cache, tmp_path / "pack.bin", tmp_path / "index.sqlite3")
     assert not (tmp_path / "pack.bin").exists()
     assert not (tmp_path / "pack.bin.part").exists()
+
+
+def test_a_non_png_tile_stops_the_build(tmp_path, cache):
+    (cache / "6" / "3" / "4.png").write_bytes(b"fixture")
+    with pytest.raises(tilepack.PackError, match="не прочитано"):
+        tilepack.build(cache, tmp_path / "pack.bin", tmp_path / "index.sqlite3")
+
+
+def test_invalid_tile_range_is_rejected(pack):
+    with closing(sqlite3.connect(pack.index)) as index:
+        with index:
+            index.execute("UPDATE pack_tiles SET length = -1")
+    with pytest.raises(tilepack.PackError, match="недопустимый диапазон"):
+        tilepack.Pack(pack.container, pack.index)
 
 
 def test_a_rebuild_that_loses_tiles_keeps_the_previous_pack(tmp_path, cache, pack):

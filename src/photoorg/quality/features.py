@@ -23,7 +23,7 @@ from dataclasses import dataclass, asdict
 
 import numpy as np
 
-FEATURES_VERSION = "sharpness-v1"
+FEATURES_VERSION = "sharpness-v2"
 
 # Длинная сторона кадра анализа. Совпадает с размером превью этапа 3: тогда
 # анализ читает готовый файл в 110 КБ вместо оригинала в 1.24 МБ.
@@ -57,6 +57,8 @@ class Features:
     sharp_blocks: float
     informative: float
     analysis_side: int
+    clipped_fraction: float
+    gradient_anisotropy: float
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -166,7 +168,10 @@ def compute(gray: np.ndarray, *, block: int = BLOCK) -> Features:
     half_selected = masked_blocks(_convolve2d(half, _LAPLACIAN), half_mask, block)
     laplacian_half = float(half_selected.var()) if half_selected.size else 0.0
 
-    gradient = energy(smoothed)
+    gx = _convolve2d(smoothed, _SOBEL_X)
+    gy = _convolve2d(smoothed, _SOBEL_Y)
+    xx, yy = gx ** 2, gy ** 2
+    gradient = xx + yy
     energy_blocks = masked_blocks(gradient, mask, block)
     tenengrad = float(energy_blocks.mean()) if energy_blocks.size else 0.0
 
@@ -194,13 +199,23 @@ def compute(gray: np.ndarray, *, block: int = BLOCK) -> Features:
         per_block = block_view(gradient, block).mean(axis=(2, 3))
         values = per_block[mask] if per_block.shape == mask.shape else per_block.ravel()
         sharp_blocks = float((values >= SHARP_BLOCK_ENERGY).mean())
+        axes = (-2, -1)
+        a = masked_blocks(xx, mask, block).mean(axis=axes)
+        b = masked_blocks(yy, mask, block).mean(axis=axes)
+        c = masked_blocks(gx * gy, mask, block).mean(axis=axes)
+        contrast = np.hypot(a - b, 2 * c)
+        total = a + b
+        anisotropy = float(np.mean(np.clip(contrast / np.maximum(total, 1e-9), 0, 1)))
     else:
         sharp_blocks = 0.0
+        anisotropy = 0.0
 
     return Features(
         laplacian_var=laplacian_var, laplacian_half=laplacian_half,
         tenengrad=tenengrad, reblur_ratio=reblur_ratio, hf_mf_ratio=hf_mf_ratio,
         sharp_blocks=sharp_blocks, informative=informative, analysis_side=side,
+        clipped_fraction=float(((smoothed <= 3) | (smoothed >= 252)).mean()),
+        gradient_anisotropy=anisotropy,
     )
 
 
@@ -271,3 +286,23 @@ def scores(rows: list[dict]) -> list[float]:
     for name, weight in WEIGHTS.items():
         total += weight * normalized[name]
     return [float(value) for value in total]
+
+
+def peer_scores(rows: list[dict], global_scores: list[float]) -> list[float]:
+    cameras: dict[tuple, list[int]] = {}
+    eras: dict[tuple, list[int]] = {}
+    for index, row in enumerate(rows):
+        scans = row["is_scan"]
+        if camera := row["camera_model"]:
+            cameras.setdefault((scans, camera.casefold().strip()), []).append(index)
+        year = row["year"]
+        if year and year.isascii() and year.isdecimal():
+            eras.setdefault((scans, int(year) // 10), []).append(index)
+
+    scores_by_peer = list(global_scores)
+    for groups in (eras, cameras):
+        for indices in groups.values():
+            if len(indices) >= 50:
+                for index, score in zip(indices, scores([rows[i] for i in indices])):
+                    scores_by_peer[index] = score
+    return scores_by_peer

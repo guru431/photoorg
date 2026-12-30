@@ -19,7 +19,7 @@ import math
 import re
 import sqlite3
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 
 from fastapi import APIRouter, Form, Request
 from starlette.responses import RedirectResponse
@@ -29,8 +29,8 @@ from ... import trash as trash_mod
 from ...media import cache
 from .. import queries
 from ..render import Denied, message, outward, page, root_of
-from .common import (application, archive_of, coordinate, distance,
-                     media_ids_of, required_number, safe_dir, write)
+from .common import (application, archive_of, coordinates, distance, media_ids_of,
+                     reconcile_preview, required_number, safe_dir, write)
 
 router = APIRouter()
 archive = APIRouter(prefix="/a/{archive_id}")
@@ -118,7 +118,7 @@ def write_face(item, face: str, build, *, confirming: bool = False):
     (write_confirming if confirming else write)(item, operation)
 
 
-def commit_and_project(app, handle, *, already_projected=None) -> None:
+def commit_and_project(app, handle, *, already_projected=None, created_id: int | None = None) -> None:
     """Фиксирует справочник и только потом проецирует его в архивы.
 
     Порядок здесь — не стиль, а условие целостности, и раньше он был обратным.
@@ -135,9 +135,15 @@ def commit_and_project(app, handle, *, already_projected=None) -> None:
     получит её при первом же обращении.
     """
     handle.commit()
+
+    def project(conn):
+        directory_mod.project(handle, conn)
+        if created_id is not None:
+            faces_people().note_added(conn, created_id)
+
     for item in app.ordered:
         if item.exists and item is not already_projected:
-            write(item, lambda conn: directory_mod.project(handle, conn))
+            write(item, project)
 
 
 def back(request: Request, fallback: str) -> RedirectResponse:
@@ -161,24 +167,23 @@ def faces_people():
 def add_person(request: Request, csrf: str = Form(""), name: str = Form(""),
                birth_year: str = Form("")):
     guard(request, csrf)
-    year = birth_year.strip()
-    # `isascii` рядом с `isdigit`: «²» для `isdigit` цифра, а `int` ниже её не
-    # берёт — выходила пятисотая вместо этого отказа.
-    if year and not (year.isascii() and year.isdigit()):
-        raise Denied(400, "Год рождения — число")
 
     app = application(request)
     handle = app.directory()
     try:
         try:
-            directory_mod.add_person(handle, name,
-                                     birth_year=int(year) if year else None)
+            with directory_mod.write_transaction(handle):
+                person_id = directory_mod.add_person(handle, name, birth_year=birth_year.strip())
         except directory_mod.DirectoryError as exc:
             raise Denied(400, str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            if not db.is_busy(exc):
+                raise
+            raise Denied(503, "Справочник занят другой командой. Повторите позже.") from exc
         # Проекция во все архивы сразу: человек заводится один раз и виден
         # везде. Архив, база которого ещё не создана, пропускается — он получит
         # проекцию при первом же обращении.
-        commit_and_project(app, handle)
+        commit_and_project(app, handle, created_id=person_id)
     finally:
         handle.close()
     return back(request, "/people")
@@ -199,10 +204,14 @@ def person_circle(request: Request, csrf: str = Form(""), person: str = Form("")
     handle = app.directory()
     try:
         try:
-            directory_mod.update_person(handle, person_id,
-                                        inner_circle=1 if value == "1" else 0)
+            with directory_mod.write_transaction(handle):
+                directory_mod.update_person(handle, person_id, inner_circle=1 if value == "1" else 0)
         except directory_mod.DirectoryError as exc:
             raise Denied(400, str(exc)) from exc
+        except sqlite3.OperationalError as exc:
+            if not db.is_busy(exc):
+                raise
+            raise Denied(503, "Справочник занят другой командой. Повторите позже.") from exc
         commit_and_project(app, handle)
     finally:
         handle.close()
@@ -256,19 +265,20 @@ def _media_date(conn, media_id: int, value: str, offset: str, reason: str) -> No
 
 @archive.post("/event/rename")
 def event_rename(request: Request, archive_id: str, csrf: str = Form(""),
-                 dir: str = Form(""), name: str = Form("")):  # noqa: A002
+                 dir: str = Form(""), name: str = Form(""),  # noqa: A002
+                 origin: str = Form("")):
     item = archive_of(request, archive_id)
     guard(request, csrf)
     rel_dir = safe_dir(dir)
     write(item, lambda conn: review.set_event_name(conn, rel_dir, name.strip()))
-    return RedirectResponse(outward(request, f"/a/{archive_id}/events"),
-                            status_code=303)
+    return _completed(request, archive_id, origin, "/events", "event-name")
 
 
 @archive.post("/event/date-shift")
 def event_date_shift(request: Request, archive_id: str, csrf: str = Form(""),
                      dir: str = Form(""), offset: str = Form(""),  # noqa: A002
-                     reason: str = Form(""), confirm: str = Form("")):
+                     reason: str = Form(""), confirm: str = Form(""),
+                     origin: str = Form("")):
     """Сдвиг даты всей папки — в два шага (раздел 12.2).
 
     Первый шаг ничего не меняет и отвечает на вопрос «что станет stale»: сколько
@@ -293,13 +303,14 @@ def event_date_shift(request: Request, archive_id: str, csrf: str = Form(""),
             conn.close()
         return page(request, "date-confirm.html", title="Сдвинуть дату папки",
                     rel_dir=rel_dir, offset=offset.strip(), reason=reason.strip(),
-                    seconds=seconds, frames=len(media), impacts=impacts)
+                    seconds=seconds, frames=len(media), impacts=impacts,
+                    origin=outward(request,
+                                   safe_return_to(request, origin, archive_id, "/events")))
 
     write(item, lambda conn: review.add_override(
         conn, scope_type=review.SCOPE_FOLDER, scope_value=rel_dir,
         kind=review.KIND_SHIFT, seconds=seconds, reason=reason.strip() or None))
-    return RedirectResponse(outward(request, f"/a/{archive_id}/events"),
-                            status_code=303)
+    return _completed(request, archive_id, origin, "/events", "date-shift")
 
 
 @archive.post("/series/best")
@@ -316,7 +327,7 @@ def series_best(request: Request, archive_id: str, csrf: str = Form(""),
 @archive.post("/face/label")
 def face_label(request: Request, archive_id: str, csrf: str = Form(""),
                face: str = Form(""), action: str = Form(""),
-               person: str = Form("")):
+               person: str = Form(""), origin: str = Form("")):
     """Решение по одному лицу. Три действия, и ни одно не выбирается само."""
     item = archive_of(request, archive_id)
     guard(request, csrf)
@@ -334,18 +345,19 @@ def face_label(request: Request, archive_id: str, csrf: str = Form(""),
             write_face(item, face, lambda conn, face_id: module.reject(conn, face_id, person_id))
     else:
         raise Denied(400, "Неизвестное действие над лицом")
-    return back(request, f"/a/{archive_id}/faces/queue")
+    return _completed(request, archive_id, origin, "/faces/queue", "face-label")
 
 
 @archive.post("/face/defer")
 def face_defer(request: Request, archive_id: str, csrf: str = Form(""),
-               face: str = Form(""), reason: str = Form(""), until: str = Form("")):
+               face: str = Form(""), reason: str = Form(""), until: str = Form(""),
+               origin: str = Form("")):
     item = archive_of(request, archive_id)
     guard(request, csrf)
     from ...faces import tasks  # noqa: PLC0415
     write_face(item, face, lambda conn, face_id: tasks.defer(
         conn, face_id, reason=reason, until=until.strip() or None))
-    return back(request, f"/a/{archive_id}/faces/queue")
+    return _completed(request, archive_id, origin, "/faces/queue", "face-defer")
 
 
 @archive.post("/face/resume")
@@ -641,6 +653,7 @@ def cluster_decision(request: Request, archive_id: str, cluster_id: int,
                                 "AND action = 'face-confirm'", (batch_id,)).fetchone():
                 _manifest_guard(conn)
                 directory_mod.project(handle, conn)
+                module.note_added(conn, person_id)
                 module.confirm_batch(conn, _cluster_faces(conn, cluster_id, chosen),
                                      person_id, crops_root=item.face_crops,
                                      keep_crops=item.keep_crops, batch_id=batch_id)
@@ -649,7 +662,7 @@ def cluster_decision(request: Request, archive_id: str, cluster_id: int,
             handle.commit()
 
         write(item, confirm_new)
-        commit_and_project(app, handle, already_projected=item)
+        commit_and_project(app, handle, already_projected=item, created_id=person_id)
         handle.execute("DELETE FROM directory_state WHERE key = ?", (pending_key,))
         handle.commit()
     finally:
@@ -770,12 +783,13 @@ def faces_lab_decide(request: Request, archive_id: str, csrf: str = Form(""),
     if not (math.isfinite(similarity) and math.isfinite(minimal)):
         raise Denied(400, "Порог и отрыв — числа")
 
-    def apply(conn):
-        return lab.decide(conn, similarity_high=similarity, margin_min=minimal,
-                          note=note.strip() or None)
-
     try:
-        write(item, apply)
+        probe = item.read_only()
+        try:
+            decision = lab.prepare_decision(probe, similarity_high=similarity, margin_min=minimal)
+        finally:
+            probe.close()
+        write(item, lambda conn: lab.record_decision(conn, decision, note=note.strip() or None))
     except review.ReviewError as exc:
         raise Denied(409, str(exc)) from exc
     return back(request, f"/a/{archive_id}/faces/lab")
@@ -786,15 +800,14 @@ def place_action(request: Request, archive_id: str, action: str,
                  csrf: str = Form(""), id: str = Form(""),  # noqa: A002
                  name: str = Form(""), lat: str = Form(""), lon: str = Form(""),
                  radius: str = Form(""), eps: str = Form(""),
-                 source: str = Form(""), target: str = Form("")):
+                 source: str = Form(""), target: str = Form(""), coords: str = Form("")):
     """Операции над местом: они меняют то, что человек уже назвал сам."""
     item = archive_of(request, archive_id)
     guard(request, csrf)
     from ...geo import places as places_mod  # noqa: PLC0415
 
     if action == "add":
-        latitude = coordinate(lat, required=True)
-        longitude = coordinate(lon, required=True)
+        latitude, longitude = coordinates(lat, lon, coords)
         size = distance(radius, default=300.0)
         write(item, lambda conn: places_mod.add_place(
             conn, name.strip(), latitude, longitude, size))
@@ -812,7 +825,15 @@ def place_action(request: Request, archive_id: str, action: str,
         return back(request, f"/a/{archive_id}/place/{into}")
     elif action == "split":
         value = distance(eps, default=50.0)
-        write(item, lambda conn: places_mod.split(conn, place_id, eps_m=value))
+        try:
+            with contextlib.closing(item.read_only()) as conn:
+                conn.execute("BEGIN")
+                snapshot = places_mod.split_input(conn, place_id)
+            plan = places_mod.plan_split(snapshot, eps_m=value)
+        except review.ReviewError as exc:
+            raise Denied(409, str(exc)) from exc
+        write(item, lambda conn: places_mod.split(conn, place_id, eps_m=value,
+                                                   prepared=(snapshot, plan)))
     else:
         raise Denied(404, "Нет такого действия над местом")
     return back(request, f"/a/{archive_id}/place/{place_id}")
@@ -853,12 +874,11 @@ def geo_decide(request: Request, archive_id: str, csrf: str = Form(""),
 @archive.post("/geo/place-event")
 def geo_place_event(request: Request, archive_id: str, csrf: str = Form(""),
                     dir: str = Form(""), lat: str = Form(""),  # noqa: A002
-                    lon: str = Form(""), radius: str = Form("")):
+                    lon: str = Form(""), radius: str = Form(""), coords: str = Form("")):
     item = archive_of(request, archive_id)
     guard(request, csrf)
     rel_dir = safe_dir(dir)
-    latitude = coordinate(lat, required=True)
-    longitude = coordinate(lon, required=True)
+    latitude, longitude = coordinates(lat, lon, coords)
     accuracy = distance(radius, default=500.0)
     from ...geo import candidates as candidates_mod  # noqa: PLC0415
 
@@ -872,7 +892,7 @@ def geo_place_event(request: Request, archive_id: str, csrf: str = Form(""),
 def geo_place_media(request: Request, archive_id: str, csrf: str = Form(""),
                     media: list[str] = Form(default=[]), lat: str = Form(""),
                     lon: str = Form(""), radius: str = Form(""),
-                    only_without: str = Form("")):
+                    only_without: str = Form(""), coords: str = Form("")):
     """Ручная координата выбранным кадрам: одному с карточки или пачке из галереи.
 
     Область здесь — список кадров, а не папка; запись у обоих способов одна
@@ -886,8 +906,7 @@ def geo_place_media(request: Request, archive_id: str, csrf: str = Form(""),
     chosen = media_ids_of(media, limit=candidates_mod.MAX_SELECTION)
     if not chosen:
         raise Denied(400, "Не выбрано ни одного кадра")
-    latitude = coordinate(lat, required=True)
-    longitude = coordinate(lon, required=True)
+    latitude, longitude = coordinates(lat, lon, coords)
     accuracy = distance(radius, default=500.0)
 
     placed = {}
@@ -953,10 +972,12 @@ def with_writer_lock(item, operation):
 #: не «поправить, если что», а проверка формы: только собственный относительный
 #: адрес. `//host` — это адрес чужого сайта, и открытый редирект на него
 #: получился бы из одной пропущенной проверки.
-_ORIGIN = re.compile(r"^/[A-Za-z0-9_\-/.?=&%]*$")
+_ORIGIN_PATH = re.compile(r"^/[A-Za-z0-9_\-/.]*$")
+_ORIGIN_QUERY = re.compile(r"[A-Za-z0-9~_+\-/.?=&%]*")
 
 
-def _origin_of(request: Request, origin: str, archive_id: str) -> str:
+def safe_return_to(request: Request, origin: str, archive_id: str,
+                   fallback: str = "/gallery") -> str:
     """Адрес возврата из формы — внутренний, без внешнего префикса прокси.
 
     Формы присылают его в двух видах: карточка кадра и сравнение — внешним
@@ -966,18 +987,34 @@ def _origin_of(request: Request, origin: str, archive_id: str) -> str:
     (FINDINGS, 2026-09-26). Поэтому префикс прокси снимается, а наружу адрес
     выпускает только `outward` — у редиректа и у ссылки на странице одинаково.
     """
-    path = origin.partition("?")[0]
+    archive_path = f"/a/{archive_id}"
+    default = archive_path + fallback
+    path, _, query = origin.partition("?")
     # Маршруты форм используют ASCII в пути. Кодированные значения выходят
     # только в параметрах запроса, где точки и разделители не меняют маршрут.
-    if (not _ORIGIN.fullmatch(origin) or "//" in path or "%" in path
+    if (len(origin) > 4096 or not _ORIGIN_PATH.fullmatch(path)
+            or not _ORIGIN_QUERY.fullmatch(query) or "//" in path
             or any(segment in {".", ".."} for segment in path.split("/"))):
-        return f"/a/{archive_id}/gallery"
+        return default
     root = root_of(request)
     if root and origin.startswith(root + "/"):
         origin = origin[len(root):]
     # Тела страниц моста писались, когда архив был один, и адресуют `/media/7`.
     # Префикс приставляется здесь по тому же правилу, что и в `legacy.py`.
-    return origin if origin.startswith("/a/") else f"/a/{archive_id}{origin}"
+    path = origin.partition("?")[0]
+    if path.startswith("/a/"):
+        return origin if path == archive_path or path.startswith(archive_path + "/") else default
+    return archive_path + origin
+
+
+def _completed(request: Request, archive_id: str, origin: str, fallback: str,
+               status: str) -> RedirectResponse:
+    target = safe_return_to(request, origin, archive_id, fallback)
+    path, _, query = target.partition("?")
+    params = [(name, value) for name, value in parse_qsl(query, keep_blank_values=True)
+              if name != "ok"]
+    params.append(("ok", status))
+    return back(request, f"{path}?{urlencode(params)}")
 
 
 def _trash_enabled(item) -> None:
@@ -1016,7 +1053,7 @@ def trash_send(request: Request, archive_id: str, csrf: str = Form(""),
         raise Denied(400, "Не выбрано ни одного кадра")
     if reason not in trash_mod.REASONS:
         reason = "manual"
-    back_to = _origin_of(request, origin, archive_id)
+    back_to = safe_return_to(request, origin, archive_id)
 
     session = application(request).session
 
@@ -1147,7 +1184,7 @@ def exif_plan(request: Request, archive_id: str, csrf: str = Form(""),
     item = archive_of(request, archive_id)
     guard(request, csrf)
     operation = _exif_kind(kind)
-    origin = outward(request, _origin_of(request, origin, archive_id))
+    origin = outward(request, safe_return_to(request, origin, archive_id))
     chosen = media_ids_of(media, limit=MAX_SELECTION)
     if not chosen:
         raise Denied(400, "Не выбрано ни одного кадра")
@@ -1238,7 +1275,7 @@ def exif_write(request: Request, archive_id: str, csrf: str = Form(""),
     except review.ReviewError as exc:
         raise Denied(409, str(exc)) from exc
     if not isinstance(result, exifwrite.WriteResult):
-        target = outward(request, _origin_of(request, origin, archive_id))
+        target = outward(request, safe_return_to(request, origin, archive_id))
         return _show_exif_preview(request, item, chosen, result, tags, target, changed=True)
     return back(request, f"/a/{archive_id}/exif?batch={result.batch_id}")
 
@@ -1268,7 +1305,7 @@ def dates_from_mtime(request: Request, archive_id: str, csrf: str = Form(""),
     chosen = media_ids_of(media, limit=MAX_SELECTION)
     if not chosen:
         raise Denied(400, "Не выбрано ни одного кадра")
-    return_to = _origin_of(request, origin, archive_id)
+    return_to = safe_return_to(request, origin, archive_id)
     problem = None
     session = application(request).session
     if snapshot:
@@ -1280,7 +1317,7 @@ def dates_from_mtime(request: Request, archive_id: str, csrf: str = Form(""),
         except review.ReviewError as exc:
             problem = str(exc)
         else:
-            return back(request, return_to)
+            return _completed(request, archive_id, return_to, "/gallery", "date-mtime")
     conn = item.read_only()
     try:
         rows = review.mtime_candidates(conn, media_ids=chosen, limit=len(chosen))
@@ -1381,32 +1418,42 @@ def story_build(request: Request, archive_id: str, csrf: str = Form(""),
         raise Denied(400, "Область не указана")
     size = required_number(limit.strip() or str(stories.DEFAULT_LIMIT), "размера")
 
+    snapshot = item.read_only()
     built: dict = {}
-
-    def run(conn):
-        built["id"] = stories.build(
-            conn, scope, chosen, title=(title or "").strip() or None,
-            limit=size).manifest_id
-
     try:
-        write(item, run)
+        revision = snapshot.execute("PRAGMA data_version").fetchone()[0]
+        snapshot.execute("BEGIN")
+        planned = stories.plan(snapshot, scope, chosen, title=title.strip() or None,
+                               limit=size)
+        snapshot.commit()
+
+        def publish(conn):
+            if snapshot.execute("PRAGMA data_version").fetchone()[0] != revision:
+                raise review.ReviewError("каталог изменился во время подбора — повторите сборку")
+            built["id"] = stories.save(conn, planned)
+
+        write(item, publish)
     except review.ReviewError as exc:
         raise Denied(409, str(exc)) from exc
+    finally:
+        snapshot.close()
     return back(request, f"/a/{archive_id}/story/{built['id']}")
 
 
 @archive.post("/story/{story_id}/replace")
 def story_replace(request: Request, archive_id: str, story_id: int,
                   csrf: str = Form(""), position: str = Form(""),
-                  media: str = Form("")):
+                  media: str = Form(""), expected: str = Form("")):
     from ... import stories  # noqa: PLC0415
 
     item = archive_of(request, archive_id)
     guard(request, csrf)
     place = required_number(position.strip(), "позиции")
     media_id = required_number(media.strip(), "кадра")
+    expected_media = required_number(expected, "кадра") if expected else None
     try:
-        write(item, lambda conn: stories.replace(conn, story_id, place, media_id))
+        write(item, lambda conn: stories.replace(
+            conn, story_id, place, media_id, expected_media=expected_media))
     except review.ReviewError as exc:
         raise Denied(409, str(exc)) from exc
     return back(request, f"/a/{archive_id}/story/{story_id}")
@@ -1431,7 +1478,9 @@ def story_unpin(request: Request, archive_id: str, story_id: int,
 
 @archive.post("/story/{story_id}/export")
 def story_export(request: Request, archive_id: str, story_id: int,
-                 csrf: str = Form(""), pdf: str = Form("")):
+                 csrf: str = Form(""), pdf: str = Form(""), previews: str = Form(""),
+                 captions: list[str] = Form(default=[]), budget_mb: str = Form(""),
+                 for_sharing: str = Form("")):
     """Выпуск подборки файлом. Пишет в `[storage].exports`, архив не трогает.
 
     POST, а не GET, и с CSRF: обработчик создаёт на диске файл с личными
@@ -1440,22 +1489,39 @@ def story_export(request: Request, archive_id: str, story_id: int,
     правило «состояние меняет только POST», записанное в шапке этого модуля
     (FINDINGS, 2026-08-12).
     """
-    from ... import stories, storyexport  # noqa: PLC0415
+    from ... import exports, stories, storyexport  # noqa: PLC0415
 
     item = archive_of(request, archive_id)
     guard(request, csrf)
     conn = item.read_only()
     try:
+        conn.execute("BEGIN")
         found = stories.manifest(conn, story_id)
         if found is None:
             raise Denied(404, f"Манифеста {story_id} в этом архиве нет")
         rows = stories.items(conn, story_id)
+        policy = exports.release_policy(conn)
+        if checked(for_sharing):
+            found, rows = storyexport.sharing_view(conn, found, rows)
     finally:
         conn.close()
 
     try:
-        target = (storyexport.contact_sheet(item.config, found, rows) if pdf == "1"
-                  else storyexport.html(item.config, found, rows))
+        if previews == "1":
+            try:
+                budget = float(budget_mb or 25)
+            except ValueError as exc:
+                raise Denied(400, "Бюджет галереи должен быть числом") from exc
+            if not 0 < budget <= 256:
+                raise Denied(400, "Бюджет галереи должен быть в диапазоне от 0 до 256 МБ")
+            plan = storyexport.preview_plan(item.config, found, rows, captions=tuple(captions))
+            target = storyexport.publish_previews(item.config, found, plan,
+                                                  max_bytes=int(budget * 1024 * 1024),
+                                                  policy=policy)
+        elif pdf == "1":
+            target = storyexport.contact_sheet(item.config, found, rows, policy=policy)
+        else:
+            target = storyexport.html(item.config, found, rows, policy=policy)
     except review.ReviewError as exc:
         raise Denied(409, str(exc)) from exc
     # Файл называется, а не отдаётся потоком: он остаётся в выгрузках, и человек
@@ -1504,12 +1570,31 @@ def calendar_note(request: Request, archive_id: str, csrf: str = Form(""),
 
 @archive.post("/override/revoke")
 def override_revoke(request: Request, archive_id: str, csrf: str = Form(""),
-                    id: str = Form("")):  # noqa: A002
+                    id: str = Form(""), origin: str = Form("")):  # noqa: A002
     item = archive_of(request, archive_id)
     guard(request, csrf)
     override_id = required_number(id.strip(), "коррекции")
     write(item, lambda conn: review.revoke_override(conn, override_id))
-    return back(request, f"/a/{archive_id}/")
+    return _completed(request, archive_id, origin, "/", "date-revoke")
+
+
+@archive.post("/reconcile")
+def reconcile_record(request: Request, archive_id: str, csrf: str = Form(""),
+                     source: str = Form(""), month: str = Form(""), verdict: str = Form(""),
+                     note: str = Form(""), signature: str = Form("")):
+    from ... import reconcile  # noqa: PLC0415
+
+    item = archive_of(request, archive_id)
+    guard(request, csrf)
+    if verdict not in reconcile.VERDICTS:
+        raise Denied(400, "Выберите решение о сверке")
+    found, _, stamp, snapshot = reconcile_preview(request, item, source, month)
+    if not application(request).session.preview_ok(signature, snapshot):
+        raise Denied(409, "Состав сверки изменился — откройте результат заново")
+    write(item, lambda conn: reconcile.open_session(
+        conn, found, month=month, scratch_id=source, stamp=stamp,
+        verdict=verdict, note=note.strip()[:1000] or None))
+    return back(request, f"/a/{archive_id}/calendar?ok=reconcile")
 
 
 router.include_router(archive)

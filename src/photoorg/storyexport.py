@@ -32,7 +32,7 @@ from html import escape
 from itertools import count
 from pathlib import Path
 
-from . import fileops
+from . import exports, fileops
 from . import logging as applog
 from .media import cache, decode
 from .review import ReviewError
@@ -62,12 +62,16 @@ CAPTION_FONTS = (
 CAPTION_FONT_SIZE = 14
 
 
-def _publish(target: Path, write, *, binary: bool = False) -> Path:
+def _publish(config, target: Path, write, *, kind: str, binary: bool = False,
+             policy: dict | None = None) -> Path:
     """Выбирает имя в момент публикации, когда файл уже целиком записан."""
     candidate = target
+    digest = None
 
     def publish(temporary):
-        nonlocal candidate
+        nonlocal candidate, digest
+        if policy is not None:
+            digest, _ = fileops.sha256_of(temporary)
         # Имя до секунды может совпасть у двух готовых выпусков. О наличии
         # предыдущего файла сообщает само переименование, без окна для гонки.
         for index in count(1):
@@ -80,9 +84,34 @@ def _publish(target: Path, write, *, binary: bool = False) -> Path:
 
     with fileops.publishing(target, binary=binary, publish=publish,
                             encoding=None if binary else "utf-8",
-                            newline=None if binary else "\n") as handle:
+                            newline=None if binary else "\n", durable=True) as handle:
         write(handle)
+    if policy is not None:
+        exports.record_release(config, candidate, kind=kind, sha256=digest, **policy)
     return candidate
+
+
+def sharing_view(conn, manifest: dict, items: list[dict]) -> tuple[dict, list[dict]]:
+    """Подборка для передачи без скрытых кадров и идентифицирующих подписей."""
+    from .geo import zones  # noqa: PLC0415
+
+    rules = zones.load(conn)
+    kept = []
+    for item in items:
+        point = conn.execute(
+            "SELECT gp.latitude, gp.longitude, p.center_lat, p.center_lon "
+            "FROM media_files f LEFT JOIN geo_points gp ON gp.media_id = f.id "
+            "LEFT JOIN place_memberships m ON m.media_id = f.id AND m.status='confirmed' "
+            "LEFT JOIN places p ON p.id = m.place_id WHERE f.id = ?",
+            (item["media_id"],)).fetchone()
+        if point and any(zone is not None and zone.policy == zones.POLICY_HIDE for zone in (
+                zones.zone_for(rules, point["latitude"], point["longitude"]),
+                zones.zone_for(rules, point["center_lat"], point["center_lon"]))):
+            continue
+        kept.append({**item, "position": len(kept) + 1, "rel_path": "",
+                     "taken_at": None, "reason": "", "source": "auto"})
+    return {**manifest, "title": "Семейная история", "scope_type": "story",
+            "scope_value": "sharing", "for_sharing": True}, kept
 
 
 def _slug(value: str) -> str:
@@ -236,7 +265,7 @@ def preview_plan(config, manifest: dict, items: list[dict], *,
 
 
 def publish_previews(config, manifest: dict, plan: HtmlPlan, *, max_bytes: int,
-                     path: Path | None = None) -> Path:
+                     path: Path | None = None, policy: dict | None = None) -> Path:
     if max_bytes <= 0:
         raise ReviewError("бюджет HTML должен быть положительным")
     if plan.missing:
@@ -249,11 +278,12 @@ def publish_previews(config, manifest: dict, plan: HtmlPlan, *, max_bytes: int,
     target = Path(path) if path else (
         Path(config.storage.exports)
         / f"story-{_slug(manifest['scope_value'])}-{_stamp()}-previews.html")
-    return _publish(target, lambda handle: handle.write(plan.body))
+    return _publish(config, target, lambda handle: handle.write(plan.body), kind="story-previews",
+                    policy=policy)
 
 
 def html(config, manifest: dict, items: list[dict], *,
-         path: Path | None = None) -> Path:
+         path: Path | None = None, policy: dict | None = None) -> Path:
     """Локальная галерея одним файлом. Кадры внутри, сеть не нужна."""
     if not items:
         raise ReviewError("подборка пуста — выпускать нечего")
@@ -268,6 +298,11 @@ def html(config, manifest: dict, items: list[dict], *,
                      f"{len(items)} кадров. Оригиналы не изменялись."))]
     for item in items:
         data = _thumbnail(config, item)
+        if data is not None and manifest.get("for_sharing"):
+            try:
+                data = _clean_preview(data)
+            except (OSError, ValueError):
+                data = None
         if data is None:
             missing += 1
             picture = (f'<div class="empty">миниатюры нет: '
@@ -290,7 +325,8 @@ def html(config, manifest: dict, items: list[dict], *,
                    "именем файла, а не пропущены.")
     parts.append(HTML_TAIL.format(footer=escape(footer)))
     body = "".join(parts)
-    return _publish(target, lambda handle: handle.write(body))
+    return _publish(config, target, lambda handle: handle.write(body), kind="story-html",
+                    policy=policy)
 
 
 def _caption_font():
@@ -314,7 +350,7 @@ def _caption_font():
 
 
 def contact_sheet(config, manifest: dict, items: list[dict], *,
-                  path: Path | None = None) -> Path:
+                  path: Path | None = None, policy: dict | None = None) -> Path:
     """PDF-лист: страницы сеткой миниатюр с подписью под каждой."""
     from PIL import Image, ImageDraw  # noqa: PLC0415 — Pillow тянется ради декодера
 
@@ -364,7 +400,7 @@ def contact_sheet(config, manifest: dict, items: list[dict], *,
         head.save(handle, "PDF", save_all=True, append_images=rest, title=manifest["title"])
 
     try:
-        return _publish(target, write, binary=True)
+        return _publish(config, target, write, kind="story-pdf", binary=True, policy=policy)
     finally:
         for page in pages:
             page.close()

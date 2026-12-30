@@ -1,9 +1,7 @@
 r"""Поиск: текст пути (этап 3б) и сопоставление запроса с сущностями архива.
 
-Индекс перестраивается целиком, а не поддерживается триггерами на
-`media_files`. Причина в цене: скан пишет десятки тысяч строк, и триггер брал бы
-плату с каждой ради операции, которая выполняется несколько раз за сессию.
-Полная перестройка на 47 814 путях занимает доли секунды.
+Индекс перестраивается целиком. Триггеры при изменении путей и названий
+событий отмечают ревизию, поэтому проверка актуальности не читает весь каталог.
 
 Индекс — производное: его отсутствие означает пустой результат поиска, а не
 потерю данных, поэтому при занятой базе перестройка молча пропускается.
@@ -12,7 +10,6 @@ r"""Поиск: текст пути (этап 3б) и сопоставление
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import sqlite3
 
@@ -20,7 +17,7 @@ from . import db
 from .db import utcnow
 
 STATE_KEY = "search.rebuilt_at"
-EVENTS_STATE_KEY = "search.event_names"
+REVISION_STATE_KEY = "search.revision"
 RESULT_LIMIT = 200
 
 _TERM_RE = re.compile(r"[^\w\-]+", re.UNICODE)
@@ -40,38 +37,17 @@ def tokens_count(conn) -> int:
     return conn.execute("SELECT COUNT(*) AS n FROM path_tokens").fetchone()["n"]
 
 
-# Пара «файл — путь» из индекса, которой нет среди проиндексированных файлов.
-# Одних счётчиков мало: сканер ключует строку по пути, и переименованная папка
-# даёт столько же новых строк `indexed`, сколько старых ушло в `missing`. Числа
-# сходились, а индекс хранил прежние пути — по новому имени папки поиск не
-# находил ничего (FINDINGS, 2026-09-26). При равных счётчиках и индексе без
-# повторов (`rebuild` пишет строку на файл) пустая разность означает равенство.
-_STALE_QUERY = """
-SELECT EXISTS (
-    SELECT media_id, path FROM path_tokens
-    EXCEPT SELECT id, rel_path FROM media_files WHERE state = 'indexed'
-) AS stale
-"""
-
-
 def in_sync(conn) -> bool:
     """Индекс описывает текущие пути и названия событий."""
-    if tokens_count(conn) != indexed_count(conn):
-        return False
-    state = conn.execute("SELECT value FROM app_state WHERE key = ?",
-                         (EVENTS_STATE_KEY,)).fetchone()
-    if state is None or state["value"] != _event_digest(_event_names(conn)):
-        return False
-    return not conn.execute(_STALE_QUERY).fetchone()["stale"]
+    return conn.execute(
+        "SELECT 1 FROM app_state a JOIN dependency_input_revisions r "
+        "ON r.input = 'search' AND a.value = CAST(r.revision AS TEXT) WHERE a.key = ?",
+        (REVISION_STATE_KEY,)).fetchone() is not None
 
 
 def _event_names(conn) -> dict[str, str]:
     return {row["rel_dir_key"]: row["name"] for row in
             conn.execute("SELECT rel_dir_key, name FROM events")}
-
-
-def _event_digest(events: dict[str, str]) -> str:
-    return hashlib.sha256(json.dumps(events, sort_keys=True).encode()).hexdigest()
 
 
 def rebuild(conn) -> int:
@@ -90,11 +66,13 @@ def rebuild(conn) -> int:
     conn.executemany("INSERT INTO path_tokens (path, event, media_id) VALUES (?,?,?)",
                      payload)
     now = utcnow()
+    revision = conn.execute("SELECT revision FROM dependency_input_revisions "
+                            "WHERE input='search'").fetchone()[0]
     conn.executemany("INSERT INTO app_state (key, value, updated_at) VALUES (?,?,?) "
                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
                      "updated_at = excluded.updated_at",
                      [(STATE_KEY, str(len(payload)), now),
-                      (EVENTS_STATE_KEY, _event_digest(events), now)])
+                      (REVISION_STATE_KEY, str(revision), now)])
     return len(payload)
 
 

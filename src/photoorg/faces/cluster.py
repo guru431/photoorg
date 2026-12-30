@@ -47,6 +47,8 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -69,10 +71,12 @@ log = applog.get("faces")
 #: (198 против 213 с), но пиковая матрица сходств отличается вчетверо — 463 МБ
 #: против 1853 МБ. Полтора гигабайта ради нуля выигрыша не берутся.
 BLOCK = 1024
+NEIGHBOR_WORK_BYTES = 192 * 1024 * 1024
 
 #: Сколько соседей хранится на лицо. Двадцати хватает: кластер человека
 #: связывается через взаимные пары, а не через полный список знакомств.
 NEIGHBORS = 20
+SERIES_SIMILARITY = 0.85
 
 #: Минимальный размер окрестности ядра (само лицо считается). Двойка означала бы,
 #: что любая случайная пара — уже кластер.
@@ -115,6 +119,8 @@ def neighbors(vectors: np.ndarray, *, k: int = NEIGHBORS, eps: float,
         return index, score
 
     matrix = np.ascontiguousarray(vectors, dtype=np.float32)
+    # При разбиении NumPy выделяет индекс intp для каждой оценки float32.
+    block = min(block, max(1, NEIGHBOR_WORK_BYTES // (total * (4 + np.dtype(np.intp).itemsize))))
     for start in range(0, total, block):
         stop = min(start + block, total)
         similarity = matrix[start:stop] @ matrix.T
@@ -122,8 +128,10 @@ def neighbors(vectors: np.ndarray, *, k: int = NEIGHBORS, eps: float,
         # единицей и иначе занимало бы первую позицию у каждого.
         similarity[np.arange(stop - start), np.arange(start, stop)] = -2.0
 
-        picked = np.argpartition(-similarity, limit - 1, axis=1)[:, :limit]
-        values = np.take_along_axis(similarity, picked, axis=1)
+        similarity *= -1
+        picked = np.argpartition(similarity, limit - 1, axis=1)[:, :limit].copy()
+        values = -np.take_along_axis(similarity, picked, axis=1)
+        del similarity
         order = np.lexsort((picked, -values), axis=1)
         candidates = np.take_along_axis(picked, order, axis=1)
         values = np.take_along_axis(values, order, axis=1)
@@ -223,10 +231,14 @@ def constraints(conn, face_ids: np.ndarray):
     position = {int(value): index for index, value in enumerate(face_ids)}
     confirmed: dict[int, int] = {}
     rejected: dict[int, set[int]] = {}
-    for row in conn.execute(
-            "SELECT face_id, person_id, status FROM face_assignments "
-            "WHERE face_id IS NOT NULL AND person_id IS NOT NULL "
-            "AND status IN ('confirmed', 'rejected')"):
+    query = ("SELECT face_id, person_id, status FROM face_assignments "
+             "WHERE face_id IS NOT NULL AND person_id IS NOT NULL "
+             "AND status IN ('confirmed', 'rejected')")
+    params = ()
+    if 0 < len(position) <= 512:
+        params = tuple(position)
+        query += " AND face_id IN (" + ",".join("?" * len(params)) + ")"
+    for row in conn.execute(query, params):
         index = position.get(int(row["face_id"]))
         if index is None:
             continue
@@ -257,6 +269,7 @@ class Partition:
     #: Было ли лицо ядром DBSCAN. Граничное лицо принадлежит кластеру, но
     #: связывать через себя не имеет права, и на экране это разные вещи.
     core: list = field(default_factory=list)
+    representatives: dict[int, list[int]] = field(default_factory=dict)
 
     @property
     def noise(self) -> int:
@@ -293,7 +306,75 @@ def partition(vectors: np.ndarray, *, eps: float, min_samples: int = MIN_SAMPLES
     return Partition(labels=labels, clusters=clusters, core=core)
 
 
-def medoid_of(vectors: np.ndarray, members: list[int]) -> tuple[int, np.ndarray]:
+@dataclass
+class SeriesView:
+    vectors: np.ndarray
+    groups: list[list[int]]
+    representatives: list[int]
+    core_allowed: np.ndarray
+    member_core_allowed: np.ndarray
+    forbidden: Callable[[int, int], bool] | None
+
+    def expand(self, found: Partition) -> Partition:
+        labels = [NOISE] * sum(map(len, self.groups))
+        core = [False] * len(labels)
+        clusters: dict[int, list[int]] = {}
+        centers: dict[int, list[int]] = {}
+        for node, members in enumerate(self.groups):
+            label = found.labels[node]
+            for member in members:
+                labels[member] = label
+                core[member] = found.core[node] and bool(self.member_core_allowed[member])
+            if label != NOISE:
+                clusters.setdefault(label, []).extend(members)
+                centers.setdefault(label, []).append(self.representatives[node])
+        return Partition(labels, {key: sorted(items) for key, items in clusters.items()},
+                         core, centers)
+
+
+def _series_groups(conn, vectors, face_ids, allowed, forbidden) -> SeriesView:
+    """Схлопывает близкие лица разных кадров серии для построения графа."""
+    series_by_face = {face_id: (series_id, media_id) for face_id, series_id, media_id in conn.execute(
+        "SELECT d.id, MIN(s.series_id), d.media_id FROM face_detections d "
+        "JOIN series_members s ON s.media_id = d.media_id GROUP BY d.id")}
+    by_series: dict[int, list[tuple[int, int]]] = {}
+    groups = []
+    for position, face_id in enumerate(face_ids):
+        source = series_by_face.get(int(face_id))
+        if source is None:
+            groups.append([position])
+        else:
+            series_id, media_id = source
+            by_series.setdefault(series_id, []).append((position, media_id))
+    for members in by_series.values():
+        found: list[tuple[list[int], set[int]]] = []
+        for position, media_id in members:
+            for group, media_ids in found:
+                if media_id in media_ids:
+                    continue
+                if forbidden is not None and any(forbidden(position, other) for other in group):
+                    continue
+                if np.all(vectors[group] @ vectors[position] >= SERIES_SIMILARITY):
+                    group.append(position)
+                    media_ids.add(media_id)
+                    break
+            else:
+                found.append(([position], {media_id}))
+        groups.extend(group for group, _ in found)
+    groups.sort(key=lambda group: group[0])
+    representatives = [next((position for position in group if allowed[position]), group[0])
+                       for group in groups]
+
+    def grouped_conflict(left: int, right: int) -> bool:
+        return any(forbidden(a, b) for a in groups[left] for b in groups[right])
+
+    reduced = vectors[representatives] if len(groups) != len(vectors) else vectors
+    return SeriesView(reduced, groups, representatives, allowed[representatives], allowed,
+                      grouped_conflict if forbidden is not None else None)
+
+
+def medoid_of(vectors: np.ndarray, members: list[int], *, candidates: list[int] | None = None
+              ) -> tuple[int, np.ndarray]:
     """Позиция самого «типичного» члена и сходства всех членов с ним.
 
     На больших кластерах медоид ищется по равномерной подвыборке: полная матрица
@@ -302,16 +383,113 @@ def medoid_of(vectors: np.ndarray, members: list[int]) -> tuple[int, np.ndarray]
     """
     if not members:
         raise ValueError("медоид пустого кластера не определён")
-    sample = members
-    if len(members) > MEDOID_SAMPLE:
-        step = len(members) / MEDOID_SAMPLE
-        sample = [members[int(index * step)] for index in range(MEDOID_SAMPLE)]
+    sample = candidates or members
+    if len(sample) > MEDOID_SAMPLE:
+        step = len(sample) / MEDOID_SAMPLE
+        sample = [sample[int(index * step)] for index in range(MEDOID_SAMPLE)]
 
     block = np.asarray(vectors[sample], dtype=np.float32)
-    center = int(np.argmax((block @ block.T).mean(axis=1)))
+    center = int(np.argmax(block @ block.mean(axis=0)))
     vector = block[center]
     similarity = np.asarray(vectors[members], dtype=np.float32) @ vector
     return sample[center], similarity
+
+
+def bridge_cut(adjacency: list[list[int]], labels: dict[int, int], *, limit: int = 3
+               ) -> list[int]:
+    """Минимальный разрез до `limit` неразмеченных вершин между двумя людьми."""
+    known = Counter(labels.values()).most_common(2)
+    if len(known) < 2:
+        return []
+    left, right = known[0][0], known[1][0]
+    source, sink = 2 * len(adjacency), 2 * len(adjacency) + 1
+    capacity: list[dict[int, int]] = [{} for _ in range(sink + 1)]
+    large = limit + 1
+
+    def edge(start, end, size):
+        capacity[start][end] = size
+        capacity[end].setdefault(start, 0)
+
+    # Вход и выход каждой вершины разделены ребром емкости один. Размеченные
+    # лица и рёбра сходства имеют ёмкость выше допустимого размера разреза.
+    for node, neighbors_at in enumerate(adjacency):
+        label = labels.get(node)
+        edge(2 * node, 2 * node + 1, large if label is not None else 1)
+        for peer in neighbors_at:
+            edge(2 * node + 1, 2 * peer, large)
+        if label == left:
+            edge(source, 2 * node, large)
+        elif label == right:
+            edge(2 * node + 1, sink, large)
+
+    flow = 0
+    while flow <= limit:
+        parent = {source: -1}
+        queue = deque([source])
+        while queue and sink not in parent:
+            node = queue.popleft()
+            for peer, available in capacity[node].items():
+                if available > 0 and peer not in parent:
+                    parent[peer] = node
+                    queue.append(peer)
+        if sink not in parent:
+            return [node for node in range(len(adjacency))
+                    if 2 * node in parent and 2 * node + 1 not in parent] if flow else []
+        path = []
+        node = sink
+        while node != source:
+            path.append((parent[node], node))
+            node = parent[node]
+        added = min(capacity[start][end] for start, end in path)
+        for start, end in path:
+            capacity[start][end] -= added
+            capacity[end][start] += added
+        flow += added
+    return []
+
+
+def bridge_preview(conn, cluster_id: int) -> dict | None:
+    """Локальная оценка разделения текущего смешанного кластера без записи."""
+    cluster = conn.execute(
+        "SELECT size, eps, people_inside FROM face_clusters WHERE id = ?", (cluster_id,),
+    ).fetchone()
+    if cluster is None or cluster["people_inside"] < 2 or cluster["size"] > 512:
+        return None
+    rows = conn.execute(
+        "SELECT d.id, d.media_id, e.vector, e.preprocessing_id, e.model_sha256, a.person_id "
+        "FROM face_cluster_members m JOIN face_detections d ON d.id = m.face_id "
+        "JOIN media_files f ON f.id = d.media_id AND f.state = 'indexed' "
+        "JOIN face_embeddings e ON e.face_id = m.face_id "
+        "LEFT JOIN face_assignments a ON a.face_id = m.face_id AND a.status = 'confirmed' "
+        "WHERE m.cluster_id = ? AND m.is_core = 1 ORDER BY d.id LIMIT 513", (cluster_id,),
+    ).fetchall()
+    models = {(row["preprocessing_id"], row["model_sha256"], len(row["vector"])) for row in rows}
+    labels = {index: row["person_id"] for index, row in enumerate(rows)
+              if row["person_id"] is not None}
+    if len(rows) > 512 or len(models) != 1 or len(set(labels.values())) < 2:
+        return None
+    vectors = np.stack([np.frombuffer(row["vector"], dtype=np.float32) for row in rows])
+    index, score = neighbors(vectors, eps=cluster["eps"])
+    graph = mutual_graph(index, score, forbidden=constraints(conn, np.array([row["id"] for row in rows])))
+    cut = bridge_cut(graph, labels)
+    if not cut:
+        return None
+    seen = set(cut)
+    sizes = []
+    for start in range(len(graph)):
+        if start in seen:
+            continue
+        component = [start]
+        seen.add(start)
+        for node in component:
+            for peer in graph[node]:
+                if peer not in seen:
+                    seen.add(peer)
+                    component.append(peer)
+        if any(node in labels for node in component):
+            sizes.append(len(component))
+    return {"faces": [{"id": rows[node]["id"], "media_id": rows[node]["media_id"]} for node in cut],
+            "sizes": sorted(sizes, reverse=True)}
 
 
 # --- измерение чистоты ------------------------------------------------------
@@ -496,15 +674,18 @@ def run(config: Config, conn, *, eps: float, min_samples: int = MIN_SAMPLES,
     result = ClusterResult(run_id=run_id, status=status, eps=eps,
                            min_samples=min_samples, counters=counters)
     try:
+        prepared = dependencies.prepare(conn, "face-clusters")
         matrix = embcache.load(conn, config.storage.cache, rebuild=rebuild_cache)
         counters.faces = len(matrix)
         if not counters.faces:
             raise ReviewError("в базе нет эмбеддингов: сначала photoorg faces detect")
 
         forbidden = constraints(conn, matrix.face_ids)
-        found = partition(matrix.vectors, eps=eps, min_samples=min_samples,
-                          core_allowed=_quality_bins(conn, matrix.face_ids),
-                          forbidden=forbidden, progress=progress)
+        view = _series_groups(conn, matrix.vectors, matrix.face_ids,
+                              _quality_bins(conn, matrix.face_ids), forbidden)
+        found = view.expand(partition(view.vectors, eps=eps, min_samples=min_samples,
+                                      core_allowed=view.core_allowed,
+                                      forbidden=view.forbidden, progress=progress))
         counters.clusters = len(found.clusters)
         counters.clustered = sum(len(members) for members in found.clusters.values())
         counters.noise = found.noise
@@ -516,7 +697,7 @@ def run(config: Config, conn, *, eps: float, min_samples: int = MIN_SAMPLES,
         # Реестр зависимостей (раздел 12.2): кластеры посчитаны этой моделью.
         # Смена весов делает несравнимыми все векторы разом, и увидеть это
         # человек обязан раньше, чем разметит кластер чужой модели.
-        dependencies.stamp(conn, "face-clusters", run_id=run_id)
+        dependencies.stamp(conn, "face-clusters", run_id=run_id, prepared=prepared)
         conn.commit()
     except BaseException as exc:
         # Не `Exception`: Ctrl+C шёл мимо отката и мимо смены статуса, а
@@ -622,7 +803,8 @@ def _store(conn, run_id: int, matrix, found: Partition, *, eps: float,
 
     for label in sorted(found.clusters):
         members = found.clusters[label]
-        center, similarity = medoid_of(matrix.vectors, members)
+        center, similarity = medoid_of(matrix.vectors, members,
+                                       candidates=found.representatives.get(label))
         core_size = sum(1 for node in members if core[node])
         cursor = conn.execute(
             "INSERT INTO face_clusters (analysis_run_id, label, size, core_size, "
@@ -697,17 +879,18 @@ def sweep(config: Config, conn, *, eps_values=SWEEP_EPS, sample: int | None = No
 
         allowed = _quality_bins(conn, face_ids)
         forbidden = constraints(conn, face_ids)
+        view = _series_groups(conn, vectors, face_ids, allowed, forbidden)
         truth = truth_of(conn, face_ids)
 
         result = SweepResult(run_id=run_id, faces=total, sample=len(rows),
                              labelled=len(truth))
         # Соседство считается один раз самым низким порогом развёртки: отбор
         # двадцати ближайших от eps не зависит, а порог лишь отсекает рёбра.
-        precomputed = neighbors(vectors, eps=min(values), progress=progress)
+        precomputed = neighbors(view.vectors, eps=min(values), progress=progress)
         for eps in values:
-            found = partition(vectors, eps=eps, min_samples=min_samples,
-                              core_allowed=allowed, forbidden=forbidden,
-                              precomputed=precomputed)
+            found = view.expand(partition(view.vectors, eps=eps, min_samples=min_samples,
+                                          core_allowed=view.core_allowed,
+                                          forbidden=view.forbidden, precomputed=precomputed))
             result.points.append(SweepPoint(
                 eps=eps, clusters=len(found.clusters),
                 clustered=sum(len(members) for members in found.clusters.values()),

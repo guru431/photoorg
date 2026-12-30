@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from .db import utcnow
-from .metadata.normalize import FILE_SOURCES
+from .metadata.normalize import FILE_SOURCES, mtime_to_iso
 
 # Приложение однопользовательское, но колонка автора в схеме есть с этапа 1:
 # журнал ручных решений без автора бесполезен, как только пользователей станет два.
@@ -369,9 +369,9 @@ def mtime_candidates(conn, *, folder: str | None = None,
         for row in conn.execute(query + condition + " ORDER BY f.id LIMIT ?",
                                 [*params, *selection, remaining]):
             item = dict(row)
-            item["proposed"] = datetime.fromtimestamp(
-                row["mtime_ns"] / 1e9).replace(microsecond=0).isoformat()
-            rows.append(item)
+            if proposed := mtime_to_iso(row["mtime_ns"]):
+                item["proposed"] = proposed
+                rows.append(item)
     return rows
 
 

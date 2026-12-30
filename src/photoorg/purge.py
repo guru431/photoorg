@@ -635,20 +635,24 @@ def _finalize_everything(config, conn, result: PurgeResult) -> None:
     connected = cache.store(cache.thumbnails_root(config.storage.cache))
     if connected:
         connected.release_handles()
-    conn.execute("BEGIN IMMEDIATE")
     try:
+        # Уборка дерева идёт по SMB. Отказ у превью не должен затронуть
+        # индекс контейнеров, поэтому контейнеры обрабатываются последними.
         for name, root in result._all_trees:
+            if name == "packed_files":
+                continue
             outcome = clear_tree(root, False)
             setattr(result, name, outcome.removed)
             result.failed.extend(outcome.failed)
         if result.failed:
-            conn.rollback()
             return
         if index.is_file():
             # Номера контейнеров не переиспользуются, даже когда всё удалено.
             # Веб мог сохранить открытые дескрипторы прежних номеров.
-            with closing(sqlite3.connect(db.file_uri(index, "mode=rw"), uri=True)) as handle:
+            with closing(sqlite3.connect(db.file_uri(index, "mode=rw"), uri=True,
+                                         timeout=30)) as handle:
                 with handle:
+                    handle.execute("BEGIN IMMEDIATE")
                     handle.execute(packstore.SEQUENCE)
                     handle.execute(
                         "INSERT INTO pack_sequence (kind, last) "
@@ -659,11 +663,17 @@ def _finalize_everything(config, conn, result: PurgeResult) -> None:
                     if handle.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                       "AND name='pack_tombstones'").fetchone():
                         handle.execute("DELETE FROM pack_tombstones")
+        outcome = clear_tree(pack_root, False)
+        result.packed_files = outcome.removed
+        result.failed.extend(outcome.failed)
+        if result.failed:
+            return
         if _packed_state(index, pack_root) != (0, 0):
             raise PurgeError("после очистки остались упакованные объекты")
         result.packed_objects = objects
         result.packed_bytes = bytes_on_disk
 
+        conn.execute("BEGIN IMMEDIATE")
         result.derivative_rows = conn.execute("DELETE FROM media_derivatives").rowcount
         conn.execute("UPDATE face_detections SET crop_key = NULL WHERE crop_key IS NOT NULL")
         # Кэш прототипов справочника — производная целиком: он собирается

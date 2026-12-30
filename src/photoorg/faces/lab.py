@@ -101,21 +101,23 @@ def _table_exists(conn) -> bool:
 
 HOLDOUT_QUERY = """
 SELECT a.face_id, a.person_id, d.media_id, d.quality_bin, d.crop_key,
-       e.vector, substr(ed.effective_at, 1, 4) AS year
+       e.vector, fa.age, substr(ed.effective_at, 1, 4) AS year
 FROM face_assignments a
 JOIN face_detections d ON d.id = a.face_id
 JOIN face_embeddings e ON e.face_id = a.face_id
+LEFT JOIN face_attributes fa ON fa.face_id = d.id
 LEFT JOIN media_effective_dates ed ON ed.media_id = d.media_id
 WHERE a.status = 'confirmed' AND a.validation_hold = 1 AND a.person_id IS NOT NULL
 ORDER BY a.face_id
 """
 
 DISTRACTOR_QUERY = """
-SELECT a.face_id, d.media_id, d.quality_bin, d.crop_key, e.vector,
+SELECT a.face_id, d.media_id, d.quality_bin, d.crop_key, e.vector, fa.age,
        substr(ed.effective_at, 1, 4) AS year
 FROM face_assignments a
 JOIN face_detections d ON d.id = a.face_id
 JOIN face_embeddings e ON e.face_id = a.face_id
+LEFT JOIN face_attributes fa ON fa.face_id = d.id
 LEFT JOIN media_effective_dates ed ON ed.media_id = d.media_id
 WHERE a.status = 'not-in-directory'
 ORDER BY a.face_id
@@ -158,10 +160,64 @@ def decades(conn) -> list[str]:
 
 # --- измерение --------------------------------------------------------------
 
+@dataclass
+class Samples:
+    manifest: str | None
+    thresholds: Thresholds
+    matcher: suggest.Matcher | None
+    names: dict[int, str]
+    holdout: list[dict]
+    distractors: list[dict]
+    revision: tuple
+    genuine: tuple[np.ndarray, np.ndarray] | None = None
+    impostor: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _revision(conn) -> tuple:
+    relevant = ("'dates','faces-model','prototypes','directory-prototypes','assignments',"
+                "'thresholds','people','face-ages'")
+    revisions = conn.execute("SELECT revision FROM dependency_input_revisions "
+                             f"WHERE input IN ({relevant}) ORDER BY input")
+    return tuple(row[0] for row in revisions)
+
+
+def score_samples(conn, *, decade: str | None = None,
+                  quality_bin: str | None = None, age_context: bool = True) -> Samples:
+    """Загружает один снимок выборки и считает сходства для всех порогов сразу."""
+    owned = not conn.in_transaction
+    if owned:
+        conn.execute("BEGIN")
+    try:
+        manifest = validation.manifest_hash(conn)
+        thresholds = active(conn)
+        matcher = suggest.Matcher(conn) if manifest is not None else None
+        samples = Samples(manifest, thresholds, matcher, {}, [], [], _revision(conn))
+        if not matcher:
+            return samples
+        samples.names = {row["id"]: row["name"] for row in conn.execute(
+            "SELECT id, name FROM people")}
+        def score(query):
+            rows = _matching([dict(row) for row in conn.execute(query)],
+                             person_id=None, decade=decade, quality_bin=quality_bin)
+            if not rows:
+                return rows, None
+            vectors = np.stack([suggest.vector_of(row.pop("vector")) for row in rows])
+            scored = matcher.scores_of(rows, vectors) if age_context else matcher.scores(vectors)
+            return rows, scored
+
+        samples.holdout, samples.genuine = score(HOLDOUT_QUERY)
+        samples.distractors, samples.impostor = score(DISTRACTOR_QUERY)
+        return samples
+    finally:
+        if owned:
+            conn.rollback()
+
+
 def measure(conn, *, similarity_high: float | None = None,
             margin_min: float | None = None, person_id: int | None = None,
             decade: str | None = None, quality_bin: str | None = None,
-            worst: int = WORST) -> dict:
+            worst: int = WORST, samples: Samples | None = None,
+            compute_curve: bool = True) -> dict:
     """Метрики и ошибки при заданных порогах, на замороженной выборке.
 
     Возвращает счётчики, precision с интервалом Уилсона, кривую FAR, опасные
@@ -169,8 +225,9 @@ def measure(conn, *, similarity_high: float | None = None,
     увереннее всего) и худшие пропуски (свой человек не узнан). Именно эти
     списки, а не среднее число, показывают, где порог лжёт.
     """
-    manifest = validation.manifest_hash(conn)
-    thresholds = active(conn)
+    samples = samples or score_samples(conn, decade=decade, quality_bin=quality_bin)
+    manifest = samples.manifest
+    thresholds = samples.thresholds
     high = thresholds.similarity_high if similarity_high is None else similarity_high
     margin = thresholds.margin_min if margin_min is None else margin_min
 
@@ -192,31 +249,27 @@ def measure(conn, *, similarity_high: float | None = None,
             "photoorg faces validation freeze.")
         return result
 
-    matcher = suggest.Matcher(conn)
+    matcher = samples.matcher
     if not matcher:
         result["refused"] = (
             "эталонов нет ни одного: сравнивать проверочные лица не с чем. "
             "Разметьте кластеры и выполните photoorg faces suggest.")
         return result
 
-    holdout = _matching([dict(row) for row in conn.execute(HOLDOUT_QUERY)],
-                        person_id=person_id, decade=decade, quality_bin=quality_bin)
-    distractors = _matching([dict(row) for row in conn.execute(DISTRACTOR_QUERY)],
-                            person_id=None, decade=decade, quality_bin=quality_bin)
-    result["holdout"] = len(holdout)
+    holdout = samples.holdout
+    distractors = samples.distractors
+    own_holdout = sum(person_id is None or row["person_id"] == person_id for row in holdout)
+    result["holdout"] = own_holdout
     result["distractors"] = len(distractors)
-    if not holdout:
+    if not own_holdout:
         result["refused"] = (
             "в проверочной выборке нет ни одного подтверждения под эти условия. "
             "Это «не измерено», а не «плохо».")
         return result
 
-    excluded = suggest.rejections(conn)
-    names = {row["id"]: row["name"] for row in conn.execute(
-        "SELECT id, name FROM people")}
-
-    vectors = np.stack([suggest.vector_of(row["vector"]) for row in holdout])
-    best, votes = matcher.scores(vectors)
+    names = samples.names
+    assert samples.genuine is not None
+    best, votes = samples.genuine
 
     genuine: list[tuple[bool, float]] = []
     accepted = missed = correct = 0
@@ -227,12 +280,14 @@ def measure(conn, *, similarity_high: float | None = None,
     for position, row in enumerate(holdout):
         verdict = matcher.verdict(
             best[position], votes[position], quality_bin=row["quality_bin"],
-            excluded=excluded.get(row["face_id"], set()),
             high_override=high, margin_override=margin)
         hit = verdict.person_id == row["person_id"]
-        genuine.append((hit, verdict.similarity))
+        own = person_id is None or row["person_id"] == person_id
+        if own:
+            genuine.append((hit, verdict.similarity))
         in_batch = verdict.zone == identity.ZONE_BATCH
-        if in_batch:
+        predicted_here = person_id is None or verdict.person_id == person_id
+        if in_batch and predicted_here:
             accepted += 1
             if hit:
                 correct += 1
@@ -247,7 +302,7 @@ def measure(conn, *, similarity_high: float | None = None,
                     "truth": names.get(row["person_id"], "—"),
                     "predicted": names.get(verdict.person_id, "—"),
                 })
-        elif hit:
+        elif hit and own:
             # Свой человек узнан, но уверенности не хватило до пакетной зоны:
             # это не ошибка распознавания, а стоимость выбранного порога, и она
             # обязана быть видна рядом с выигрышем от него.
@@ -263,18 +318,24 @@ def measure(conn, *, similarity_high: float | None = None,
 
     impostor: list[float] = []
     if distractors:
-        vectors = np.stack([suggest.vector_of(row["vector"]) for row in distractors])
-        rival, rival_votes = matcher.scores(vectors)
-        impostor = [float(value) for value in rival.max(axis=1)]
+        assert samples.impostor is not None
+        rival, rival_votes = samples.impostor
+        if compute_curve:
+            if person_id is None:
+                impostor = rival.max(axis=1).tolist()
+            elif person_id in matcher.index:
+                impostor = rival[:, matcher.index[person_id]].tolist()
+        false_distractors = 0
         for position, row in enumerate(distractors):
             verdict = matcher.verdict(
                 rival[position], rival_votes[position],
                 quality_bin=row["quality_bin"],
-                excluded=excluded.get(row["face_id"], set()),
                 high_override=high, margin_override=margin)
-            if verdict.zone != identity.ZONE_BATCH:
+            if (verdict.zone != identity.ZONE_BATCH
+                    or (person_id is not None and verdict.person_id != person_id)):
                 continue
             accepted += 1
+            false_distractors += 1
             # Чужой человек, попавший в зону пакетного подтверждения, — самая
             # дорогая ошибка: одна кнопка припишет его кому-то из своих.
             false_accept.append({
@@ -284,18 +345,16 @@ def measure(conn, *, similarity_high: float | None = None,
                 "margin": verdict.margin, "truth": "нет в справочнике",
                 "predicted": names.get(verdict.person_id, "—"),
             })
-        result["far"] = sum(
-            1 for item in false_accept if item["truth"] == "нет в справочнике"
-        ) / len(distractors)
+        result["far"] = false_distractors / len(distractors)
 
     low, high_bound = identity.wilson(correct, accepted) if accepted else (0.0, 1.0)
     result.update({
         "batch": accepted, "correct": correct,
         "precision": correct / accepted if accepted else None,
         "precision_low": low, "precision_high": high_bound,
-        "recall": correct / len(holdout) if holdout else None,
+        "recall": correct / own_holdout,
         "missed": missed,
-        "curve": identity.far_curve(genuine, impostor),
+        "curve": identity.far_curve(genuine, impostor) if compute_curve else [],
         # Этот набор открыт для развёрток и просмотра ошибок: по нему выбирают
         # пороги. Его нельзя одновременно предъявлять независимой приёмкой.
         "batch_quality_sufficient": bool(distractors) and identity.auto_confirm_allowed(correct, accepted),
@@ -314,22 +373,23 @@ def measure(conn, *, similarity_high: float | None = None,
 
 def sweep(conn, *, values: list[float] | None = None, margin_min: float | None = None,
           person_id: int | None = None, decade: str | None = None,
-          quality_bin: str | None = None) -> list[dict]:
+          quality_bin: str | None = None, samples: Samples | None = None) -> list[dict]:
     """Метрики при нескольких порогах сразу — таблица, по которой выбирают.
 
     Одно число («precision 0.97») не позволяет выбрать порог: неизвестно, чем за
     него заплачено. Строка развёртки показывает обе стороны сразу — сколько лиц
     попадает в пакетную зону и сколько чужих туда же.
     """
+    samples = samples or score_samples(conn, decade=decade, quality_bin=quality_bin)
     if values is None:
-        current = active(conn).similarity_high
+        current = samples.thresholds.similarity_high
         values = [round(current + step * SWEEP_STEP, 4)
                   for step in range(-SWEEP_SPAN, SWEEP_SPAN + 1)]
     rows: list[dict] = []
     for value in values:
         found = measure(conn, similarity_high=value, margin_min=margin_min,
                         person_id=person_id, decade=decade, quality_bin=quality_bin,
-                        worst=0)
+                        worst=0, samples=samples, compute_curve=False)
         rows.append({
             "similarity_high": value, "batch": found["batch"],
             "correct": found["correct"], "precision": found["precision"],
@@ -353,8 +413,15 @@ def snapshot(found: dict) -> dict:
     return {key: found.get(key) for key in SNAPSHOT_KEYS}
 
 
-def decide(conn, *, similarity_high: float, margin_min: float,
-           note: str | None = None, author: str = AUTHOR) -> dict:
+@dataclass(frozen=True)
+class Decision:
+    manifest: str
+    revision: tuple
+    before: dict
+    after: dict
+
+
+def prepare_decision(conn, *, similarity_high: float, margin_min: float) -> Decision:
     """Записывает решение о порогах с метриками до и после.
 
     Отказ без замороженного манифеста здесь такой же обязательный, как в
@@ -376,27 +443,44 @@ def decide(conn, *, similarity_high: float, margin_min: float,
     if not 0.0 <= margin_min < 1.0:
         raise ReviewError("минимальный отрыв лежит между 0 и 1")
 
-    before = measure(conn, worst=0)
+    samples = score_samples(conn)
+    before = measure(conn, worst=0, samples=samples, compute_curve=False)
     after = measure(conn, similarity_high=similarity_high, margin_min=margin_min,
-                    worst=0)
+                    worst=0, samples=samples, compute_curve=False)
     # Манифест есть, а измерять всё равно нечем — нет эталонов или подтверждений
     # в проверочной выборке. Строка с пустыми метриками становилась действующим
     # решением, обоснованным ничем, — тот же отказ, что без манифеста.
     refused = after.get("refused") or before.get("refused")
     if refused:
         raise ReviewError(f"решение о порогах нечем обосновать: {refused}")
+    return Decision(samples.manifest, samples.revision, snapshot(before), snapshot(after))
 
+
+def record_decision(conn, decision: Decision, *, note: str | None = None,
+                    author: str = AUTHOR) -> dict:
+    if (decision.manifest != validation.manifest_hash(conn)
+            or decision.revision != _revision(conn)):
+        raise ReviewError("Данные оценки изменились. Повторите решение на обновлённой выборке.")
+
+    before, after = decision.before, decision.after
     conn.execute("UPDATE threshold_decisions SET active = 0 WHERE active = 1")
     cursor = conn.execute(
         "INSERT INTO threshold_decisions (similarity_high, margin_min, "
         "metrics_before, metrics_after, manifest_hash, holdout, distractors, "
         "note, author, active, created_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)",
-        (similarity_high, margin_min,
-         json.dumps(snapshot(before), ensure_ascii=False),
-         json.dumps(snapshot(after), ensure_ascii=False), manifest,
+        (after["similarity_high"], after["margin_min"],
+         json.dumps(before, ensure_ascii=False),
+         json.dumps(after, ensure_ascii=False), decision.manifest,
          after["holdout"], after["distractors"], note, author, utcnow()))
-    return {"id": int(cursor.lastrowid), "before": snapshot(before),
-            "after": snapshot(after), "manifest_hash": manifest}
+    return {"id": int(cursor.lastrowid), "before": before,
+            "after": after, "manifest_hash": decision.manifest}
+
+
+def decide(conn, *, similarity_high: float, margin_min: float,
+           note: str | None = None, author: str = AUTHOR) -> dict:
+    """Записывает решение о порогах с метриками до и после."""
+    prepared = prepare_decision(conn, similarity_high=similarity_high, margin_min=margin_min)
+    return record_decision(conn, prepared, note=note, author=author)
 
 
 def history(conn, *, limit: int = 20) -> list[dict]:

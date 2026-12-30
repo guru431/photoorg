@@ -34,7 +34,7 @@
 <p class="muted">{{ start }}–{{ end }}: {{ items | length }} эталонов, из них
   ручных {{ manual }}</p>
 <div class="faces">
-  {% for item in items %}{{ fc.figure(prefix, csrf, item) }}{% endfor %}
+  {% for item in items %}{{ fc.figure(prefix, csrf, item, origin=current_url) }}{% endfor %}
 </div>
 {% endfor %}
 {% else %}
@@ -71,12 +71,12 @@
 {% endif %}
 
 <h2>Предположения, требующие просмотра ({{ suggested | length }})</h2>
-{{ fc.decisions(prefix, csrf, suggested, person.id) }}
+{{ fc.decisions(prefix, csrf, suggested, person.id, current_url) }}
 
 <h2>Подтверждённые лица ({{ confirmed | length }})</h2>
 {% if confirmed %}
 <div class="faces">
-  {% for item in confirmed %}{{ fc.figure(prefix, csrf, item) }}{% endfor %}
+  {% for item in confirmed %}{{ fc.figure(prefix, csrf, item, origin=current_url, photo_context="person:" ~ person.id) }}{% endfor %}
 </div>
 {% else %}
 <p class="muted">Пока ни одного.</p>

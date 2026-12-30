@@ -421,24 +421,36 @@ ORDER BY g.member_count DESC, g.id
 """
 
 MEMBER_QUERY = """
-SELECT d.media_id, d.distance, f.rel_path, f.size, f.content_hash,
+SELECT d.group_id, d.media_id, d.distance, f.rel_path, f.size, f.content_hash,
        m.width, m.height, m.datetime_original
 FROM duplicate_members d
 JOIN media_files f ON f.id = d.media_id
 LEFT JOIN media_metadata m ON m.media_id = d.media_id
-WHERE d.group_id = ?
-ORDER BY d.media_id
+WHERE d.group_id IN ({group_ids})
+ORDER BY d.group_id, d.media_id
 """
 
 
 def list_groups(conn, *, kind: str | None = None, group_class: str | None = None,
                 limit: int | None = None) -> list[dict]:
-    rows = list(conn.execute(GROUP_QUERY, (kind, kind, group_class, group_class)))
-    if limit is not None:
+    params = (kind, kind, group_class, group_class)
+    if limit is not None and limit >= 0:
+        rows = list(conn.execute(GROUP_QUERY + " LIMIT ?", (*params, limit)))
+    else:
+        rows = list(conn.execute(GROUP_QUERY, params))
+    if limit is not None and limit < 0:
         rows = rows[:limit]
+    members_by_group = {row["id"]: [] for row in rows}
+    ids = list(members_by_group)
+    for start in range(0, len(ids), 500):
+        batch = ids[start:start + 500]
+        query = MEMBER_QUERY.format(group_ids=",".join("?" for _ in batch))
+        for member in conn.execute(query, batch):
+            item = dict(member)
+            members_by_group[item.pop("group_id")].append(item)
     result = []
     for row in rows:
-        members = [dict(member) for member in conn.execute(MEMBER_QUERY, (row["id"],))]
+        members = members_by_group[row["id"]]
         # Копия, которую предлагается оставить, идёт в группе первой: по этому
         # списку человек удаляет файлы, и «оставить» должно быть видно сразу.
         members.sort(key=lambda member: member["media_id"] != row["preferred_media_id"])
@@ -483,7 +495,8 @@ def export_csv(config: Config, conn, path: Path | None = None) -> Path:
                     group["id"], group["kind"],
                     gr.CLASS_TITLES.get(group["group_class"], group["group_class"]),
                     "keep" if keep else "duplicate",
-                    member["distance"], member["media_id"], member["rel_path"],
+                    member["distance"], member["media_id"],
+                    fileops.spreadsheet_text(member["rel_path"]),
                     member["size"], member["width"] or "", member["height"] or "",
                     member["datetime_original"] or "", member["content_hash"] or "",
                     group["preferred_reason"] if keep else "",

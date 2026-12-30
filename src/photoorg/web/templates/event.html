@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% import "_grid.html" as ui %}
+{% import "_geo_picker.html" as picker %}
+{% block head %}{{ picker.head(root) }}{% endblock %}
 {% block main %}
 <h2>{{ name }}</h2>
 {# Список событий считает только файлы самой папки, страница — с подпапками:
@@ -11,13 +13,18 @@
 
 <form method="post" action="{{ prefix }}/event/rename">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ current_url }}">
   <input type="hidden" name="dir" value="{{ rel_dir }}">
   <input type="text" name="name" value="{{ name }}" required>
   <button>Переименовать событие</button>
 </form>
+{% if curated_owner %}
+<p>Курируемое событие <a href="{{ prefix }}/curated/{{ curated_owner.id }}">{{ curated_owner.title }}</a></p>
+{% endif %}
 
 <form method="post" action="{{ prefix }}/event/date-shift">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ current_url }}">
   <input type="hidden" name="dir" value="{{ rel_dir }}">
   <input type="text" name="offset" placeholder="+1:00:00" required
          style="min-width:120px">
@@ -29,10 +36,7 @@
 <form method="post" action="{{ prefix }}/geo/place-event">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="dir" value="{{ rel_dir }}">
-  <input type="text" name="lat" placeholder="широта" required style="min-width:120px">
-  <input type="text" name="lon" placeholder="долгота" required style="min-width:120px">
-  <input type="text" name="radius" placeholder="точность, м" value="500"
-         style="min-width:120px">
+  {{ picker.fields(prefix, root, csrf, picker_tiles, 500) }}
   <button>Привязать всю папку вручную</button>
 </form>
 <p class="muted">
@@ -49,6 +53,7 @@
     {{ (row.created_at or "")[:19] }}</span>
   <form method="post" action="{{ prefix }}/override/revoke" style="margin:0">
     <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="origin" value="{{ current_url }}">
     <input type="hidden" name="id" value="{{ row.id }}">
     <button>Отменить</button>
   </form>
@@ -58,5 +63,6 @@
 
 {{ ui.sort_switch(prefix ~ "/event?dir=" ~ (rel_dir | urlencode), sort, sort_choices) }}
 {{ ui.grid(items, prefix, empty="В папке нет проиндексированных файлов",
-           show_score=(sort == "blur")) }}
+           show_score=(sort == "blur"), photo_context=photo_context) }}
 {% endblock %}
+{% block scripts %}{{ picker.scripts(root) }}{% endblock %}

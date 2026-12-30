@@ -19,7 +19,7 @@ import uuid
 
 from ..db import utcnow
 from ..review import AUTHOR, ReviewError, audit
-from .geometry import (MIN_RADIUS_M, RADIUS_MARGIN_M, centroid, haversine,
+from .geometry import (MIN_RADIUS_M, RADIUS_MARGIN_M, SpatialGrid, centroid, haversine,
                        radius_of)
 
 KIND_MANUAL = "manual"
@@ -167,16 +167,7 @@ def merge(conn, source_id: int, target_id: int, *, author: str = AUTHOR) -> int:
     return len(members) + max(0, without_point)
 
 
-def split(conn, place_id: int, *, eps_m: float, min_samples: int = 2,
-          author: str = AUTHOR) -> list[int]:
-    """Разбивает место на части более тонкой кластеризацией его же точек.
-
-    Нужно, когда одно «место» склеило соседние объекты: радиус кластера рос по
-    цепочке точек, и парк с посёлком оказались одним местом. Точки, ставшие
-    шумом при меньшем eps, остаются в исходном месте — они не выбрасываются.
-    """
-    from .geometry import dbscan  # noqa: PLC0415
-
+def split_input(conn, place_id: int):
     row = conn.execute("SELECT name, kind, name_source FROM places WHERE id = ? "
                        "AND active = 1", (place_id,)).fetchone()
     if row is None:
@@ -188,7 +179,13 @@ def split(conn, place_id: int, *, eps_m: float, min_samples: int = 2,
         "ORDER BY m.media_id", (place_id,)))
     if len(members) < 2:
         raise ReviewError("в месте меньше двух фотографий — делить нечего")
+    return row, members
 
+
+def plan_split(snapshot, *, eps_m: float, min_samples: int = 2):
+    from .geometry import dbscan  # noqa: PLC0415
+
+    _, members = snapshot
     coordinates = [(member["latitude"], member["longitude"]) for member in members]
     labels = dbscan(coordinates, eps_m=eps_m, min_samples=min_samples)
     clusters: dict[int, list[int]] = {}
@@ -198,6 +195,20 @@ def split(conn, place_id: int, *, eps_m: float, min_samples: int = 2,
     if len(clusters) < 2:
         raise ReviewError(f"при eps {eps_m:.0f} м место остаётся единым — "
                           "уменьшите порог")
+    return coordinates, labels, clusters
+
+
+def split(conn, place_id: int, *, eps_m: float, min_samples: int = 2,
+          author: str = AUTHOR, prepared=None) -> list[int]:
+    """Разбивает место, оставляя шумовые точки в исходном месте."""
+    snapshot = split_input(conn, place_id)
+    row, members = snapshot
+    if prepared is None:
+        coordinates, labels, clusters = plan_split(snapshot, eps_m=eps_m, min_samples=min_samples)
+    else:
+        previous, (coordinates, labels, clusters) = prepared
+        if snapshot != previous:
+            raise ReviewError("место изменилось при расчёте; повторите разделение")
 
     now = utcnow()
     batch = uuid.uuid4().hex
@@ -320,3 +331,16 @@ def nearest(places: list[dict], lat: float, lon: float) -> tuple[dict | None, fl
         if distance <= place["radius_m"] and distance < best_distance:
             best, best_distance = place, distance
     return best, best_distance if best else float("inf")
+
+
+class PlaceIndex:
+    def __init__(self, places: list[dict]) -> None:
+        self.places = places
+        self.grid = SpatialGrid([(place["center_lat"], place["center_lon"])
+                                 for place in places],
+                                max((place["radius_m"] for place in places), default=0))
+
+    def nearest(self, lat: float, lon: float) -> tuple[dict | None, float]:
+        keys = self.grid.nearby(self.grid.key((lat, lon)))
+        indices = sorted(index for key in keys for index in self.grid.cells.get(key, ()))
+        return nearest([self.places[index] for index in indices], lat, lon)

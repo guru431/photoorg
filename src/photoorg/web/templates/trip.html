@@ -68,10 +68,10 @@
       <span class="muted">{{ stop.first_at[:10] }}, кадров {{ stop.media }}</span></h4>
   <div class="grid">
     {%- for frame in stop.frames %}
-    <a href="{{ prefix }}/media/{{ frame.id }}">
+    <a class="cell" href="{{ prefix }}/media/{{ frame.id }}">
       {%- if frame.cache_key %}
       <img src="{{ prefix }}/thumb/{{ frame.id }}" alt="" loading="lazy">
-      {%- else %}<span class="pill">без миниатюры</span>{% endif %}
+      {%- else %}<div class="empty">без миниатюры</div>{% endif %}
     </a>
     {%- endfor %}
   </div>
@@ -87,12 +87,21 @@
       row.rel_dir }}</a> <span class="muted">({{ row.media }})</span></li>
   {%- endfor %}
 </ul>
+{% if trip.events | length >= 2 %}
+<details>
+  <summary>Сохранить папки как курируемое событие</summary>
+  <form method="post" action="{{ prefix }}/curated/create">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Название <input name="title" required></label>
+    <label>Причина объединения <input name="reason" required></label>
+    <label>Папки, по одной на строку
+      <textarea name="folders" rows="5" required>{{ trip.events | map(attribute='rel_dir') | join('\n') }}</textarea>
+    </label>
+    <button>Создать курируемое событие</button>
+  </form>
+</details>
 {% endif %}
-
-<p class="muted">
-  Страница ничего не сохраняет: поездка здесь — это диапазон дат, а не запись в
-  базе. Название и состав утверждает человек, и такой команды пока нет.
-</p>
+{% endif %}
 {% endblock %}
 {% block scripts %}
 <script src="{{ root }}/static/vendor-leaflet.js"></script>

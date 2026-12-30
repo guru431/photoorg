@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 
 import numpy as np
@@ -278,12 +279,15 @@ def medoids(vectors: np.ndarray, count: int) -> list[int]:
     if total == 0:
         return []
     limit = max(1, min(count, total))
-    similarity = matrix @ matrix.T
-    chosen = [int(np.argmax(similarity.mean(axis=1)))]
+    # Среднее попарных сходств равно скалярному произведению со средним вектором.
+    center = int(np.argmax(matrix @ matrix.mean(axis=0)))
+    chosen = [center]
+    closeness = matrix @ matrix[center]
     while len(chosen) < limit:
-        closeness = similarity[:, chosen].max(axis=1)
-        closeness[chosen] = 2.0
-        chosen.append(int(np.argmin(closeness)))
+        closeness[chosen[-1]] = np.inf
+        candidate = int(np.argmin(closeness))
+        chosen.append(candidate)
+        np.maximum(closeness, matrix @ matrix[candidate], out=closeness)
     return chosen
 
 
@@ -303,10 +307,10 @@ def vouched(vectors: np.ndarray) -> list[int]:
     matrix = np.asarray(vectors, dtype=np.float32)
     if matrix.shape[0] < 2:
         return list(range(matrix.shape[0]))
-    similarity = matrix @ matrix.T
-    center = int(np.argmax(similarity.mean(axis=1)))
+    center = int(np.argmax(matrix @ matrix.mean(axis=0)))
+    similarity = matrix @ matrix[center]
     return [index for index in range(matrix.shape[0])
-            if index == center or similarity[index, center] >= SIMILARITY_LOW]
+            if index == center or similarity[index] >= SIMILARITY_LOW]
 
 
 def prototype_budget(total: int) -> int:
@@ -503,10 +507,12 @@ def far_curve(genuine: list[tuple[bool, float]],
         return []
     scores = sorted({round(value, 3) for _, value in genuine} | set(
         round(value, 3) for value in impostor), reverse=True)
+    impostor_sorted = sorted(impostor)
+    genuine_hits = sorted(value for hit, value in genuine if hit)
     curve = []
     for threshold in scores:
-        accepted = sum(1 for value in impostor if value >= threshold)
-        correct = sum(1 for hit, value in genuine if hit and value >= threshold)
+        accepted = len(impostor_sorted) - bisect_left(impostor_sorted, threshold)
+        correct = len(genuine_hits) - bisect_left(genuine_hits, threshold)
         curve.append({
             "threshold": threshold,
             "far": accepted / len(impostor),

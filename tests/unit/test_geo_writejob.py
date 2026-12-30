@@ -18,6 +18,16 @@ from photoorg import cli
 from photoorg.geo import writejob
 
 
+@pytest.mark.parametrize(("taken", "offset", "method", "expected"), [
+    ("2024-07-01T12:00:00", 0, "none", None),
+    ("2024-07-01T12:00:00+03:00", 10800, "exif-timezone", "2024-07-01T09:00:00"),
+    ("2024-07-01T09:00:00Z", 10800, "manual", "2024-07-01T09:00:00"),
+    ("2024-07-01T12:00:00", 10800, "manual", "2024-07-01T09:00:00"),
+])
+def test_gps_time_uses_only_one_offset_and_requires_evidence(taken, offset, method, expected):
+    assert writejob._to_utc(taken, offset, method) == expected
+
+
 class FrozenClock(datetime):
     """Одна и та же секунда на оба экспорта — без реальных часов."""
 
@@ -46,7 +56,8 @@ def test_two_exports_in_one_second_keep_both_manifests(tmp_path, monkeypatch):
     состояния, по которому сверяется запись."""
     backup = tmp_path / "backup"
     backup.mkdir()
-    config = SimpleNamespace(storage=SimpleNamespace(exports=tmp_path / "exports"))
+    config = SimpleNamespace(storage=SimpleNamespace(exports=tmp_path / "exports"),
+                             archive=SimpleNamespace(path=tmp_path / "archive"))
     batches = iter([
         [writejob.JobItem(media_id=1, path="IMG_1.jpg", sha256="1" * 64, size=1)],
         [writejob.JobItem(media_id=2, path="IMG_2.jpg", sha256="2" * 64, size=2)],
@@ -87,7 +98,8 @@ def test_failed_export_leaves_no_manifest_or_args(tmp_path, monkeypatch, failure
     backup = tmp_path / "backup"
     backup.mkdir()
     exports = tmp_path / "exports"
-    config = SimpleNamespace(storage=SimpleNamespace(exports=exports))
+    config = SimpleNamespace(storage=SimpleNamespace(exports=exports),
+                             archive=SimpleNamespace(path=tmp_path / "archive"))
     name = "IMG\n1.jpg" if failure == "invalid_path" else "IMG_1.jpg"
     item = writejob.JobItem(media_id=1, path=name, sha256="1" * 64, size=1)
     monkeypatch.setattr(writejob, "collect", lambda *args, **kwargs: [item])
@@ -116,12 +128,14 @@ def test_failed_export_leaves_no_manifest_or_args(tmp_path, monkeypatch, failure
     ({"EXIF:GPSAltitudeRef": 0}, False),
     ({"XMP:GPSAltitudeRef": "Below Sea Level"}, False),
 ])
-def test_altitude_left_in_xmp_is_not_reported_clean(monkeypatch, record, clean):
+def test_altitude_left_in_xmp_is_not_reported_clean(tmp_path, monkeypatch, record, clean):
     """Задание снимает высоту и из EXIF, и из XMP, а сверка смотрела только в
     EXIF: уцелевшая XMP-копия давала «всё сошлось» (FINDINGS, 2026-10-17)."""
     from photoorg.scanner import runner
 
-    item = writejob.JobItem(media_id=1, path="IMG_1.jpg", sha256="1" * 64, size=1)
+    image = tmp_path / "IMG_1.jpg"
+    image.write_bytes(b"x")
+    item = writejob.JobItem(media_id=1, path=str(image), sha256="1" * 64, size=1)
 
     class Pool:
         def __init__(self, *args, **kwargs):
@@ -139,10 +153,11 @@ def test_altitude_left_in_xmp_is_not_reported_clean(monkeypatch, record, clean):
 
     monkeypatch.setattr(runner, "ExifToolPool", Pool)
     monkeypatch.setattr(writejob, "_mtime_preserved", lambda item: True)
-    config = SimpleNamespace(exiftool_path="exiftool",
+    config = SimpleNamespace(exiftool_path="exiftool", archive=SimpleNamespace(path=tmp_path),
                              processing=SimpleNamespace(io_workers=1))
     job = writejob.Job(kind=writejob.KIND_ALTITUDE, created_at="", backup="",
-                       args_path="", manifest_path="нет-такого.json", items=[item])
+                       args_path="", manifest_path=str(tmp_path / "job.manifest.json"),
+                       items=[item])
 
     result = writejob.verify_after(config, job)
 
@@ -200,11 +215,12 @@ def test_backup_must_be_separate_and_preflight_rechecks_it(tmp_path, capsys):
                        str(tmp_path / "job.manifest.json"), items)
     manifest = tmp_path / "job.manifest.json"
     manifest.write_text(json.dumps(job.as_dict()), encoding="utf-8")
+    config = SimpleNamespace(exiftool_path="exiftool", archive=SimpleNamespace(path=archive))
     (backup / "a.jpg").write_bytes(b"bad")
-    assert writejob.verify_before(job).invalid_backup == [items[0].path]
+    assert writejob.verify_before(config, job).invalid_backup == [items[0].path]
     assert writejob.written_items(job) == items[1:]
     (backup / "a.jpg").write_bytes(content)
-    assert writejob.verify_before(job).matched == 2
+    assert writejob.verify_before(config, job).matched == 2
     assert writejob.written_items(job) == items
     assert (tmp_path / "run.args").read_text(encoding="utf-8").count("-execute") == 2
 
@@ -214,7 +230,6 @@ def test_backup_must_be_separate_and_preflight_rechecks_it(tmp_path, capsys):
         writejob.written_items(job)
     for original in originals:
         original.write_bytes(b"changed")
-    config = SimpleNamespace(exiftool_path="exiftool")
     args = SimpleNamespace(before=True, manifest=manifest)
     assert cli.cmd_geo_verify_write(config, args) == cli.EXIT_ERROR
     assert "Теперь запустите" not in capsys.readouterr().out

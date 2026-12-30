@@ -165,7 +165,8 @@ def clusters(conn, *, limit: int = POOL) -> list[Task]:
     """
     rows = conn.execute(
         "SELECT c.id, c.size, c.core_size, c.people_inside, c.medoid_face_id, "
-        "       p.name AS likely_name, "
+        "       p.name AS likely_name, dm.crop_key AS medoid_crop, "
+        "       fm.id AS medoid_media, md.cache_key AS medoid_thumb, "
         "       SUM(CASE WHEN a.id IS NULL THEN 1 ELSE 0 END) AS undecided, "
         "       COUNT(DISTINCT CASE WHEN a.id IS NULL THEN d.media_id END) AS frames "
         "FROM face_clusters c "
@@ -175,6 +176,9 @@ def clusters(conn, *, limit: int = POOL) -> list[Task]:
         "LEFT JOIN face_assignments a ON a.face_id = d.id "
         "     AND a.status IN ('confirmed', 'not-in-directory') "
         "LEFT JOIN people p ON p.id = c.likely_person_id "
+        "LEFT JOIN face_detections dm ON dm.id = c.medoid_face_id "
+        "LEFT JOIN media_files fm ON fm.id = dm.media_id AND fm.state = 'indexed' "
+        "LEFT JOIN media_derivatives md ON md.media_id = fm.id "
         "GROUP BY c.id HAVING undecided > 0 "
         "ORDER BY undecided DESC, c.id LIMIT ?", (limit,)).fetchall()
 
@@ -198,12 +202,16 @@ def clusters(conn, *, limit: int = POOL) -> list[Task]:
         else:
             reasons.append("человек не назван: кластер станет именем только после "
                            "подтверждения")
+        thumb = None
+        if row["medoid_media"] and row["medoid_crop"]:
+            thumb = f'/facecrop/{row["medoid_face_id"]}'
+        elif row["medoid_thumb"]:
+            thumb = f'/thumb/{row["medoid_media"]}'
         tasks.append(Task(
             kind=KIND_CLUSTER, url=f'/faces/cluster/{row["id"]}',
             title=f'Кластер из {row["size"]} лиц',
             frames=row["frames"], seconds=seconds, reasons=tuple(reasons),
-            thumb=(f'/facecrop/{row["medoid_face_id"]}'
-                   if row["medoid_face_id"] else None)))
+            thumb=thumb))
     return tasks
 
 
@@ -473,7 +481,10 @@ def progress(conn, *, since: str) -> dict:
     counts = {key: 0 for key in PROGRESS_ACTIONS}
     frames = 0
     for row in conn.execute(
-            "SELECT action, new_value FROM audit_log WHERE created_at >= ?",
+            "SELECT a.action, a.new_value, g.placed FROM audit_log a "
+            "LEFT JOIN geo_place_batches g ON a.batch_id = g.id AND g.undone_at IS NULL "
+            "AND a.action IN ('geo-place-event', 'geo-place-media') "
+            "WHERE a.created_at >= ?",
             (since,)):
         for key, actions in PROGRESS_ACTIONS.items():
             if row["action"] in actions:
@@ -481,5 +492,7 @@ def progress(conn, *, since: str) -> dict:
         if row["action"] == "geo-candidates-confirm":
             value = (row["new_value"] or "").strip()
             frames += int(value) if value.isdigit() else 0
+        elif row["placed"] is not None:
+            frames += row["placed"]
     counts["geo_frames"] = frames
     return counts

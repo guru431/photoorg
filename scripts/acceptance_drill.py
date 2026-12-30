@@ -379,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
   3. Только после этого: photoorg accept --note "…"
 
 Прибрать за собой:
-  photoorg scratch close {archive_id}
+  photoorg scratch close --id {archive_id}
   {cleanup_command(work)}
 """)
     return 0 if ok else 1

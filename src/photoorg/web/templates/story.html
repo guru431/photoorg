@@ -42,7 +42,26 @@
     <input type="hidden" name="pdf" value="1">
     <button>контактный лист PDF</button>
   </form>
+  <form method="post" action="{{ prefix }}/story/{{ story.id }}/export" style="display:inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="for_sharing" value="1">
+    <button>HTML для передачи без подписей</button>
+  </form>
 </div>
+<details>
+  <summary>HTML-галерея с увеличением</summary>
+  <form method="post" action="{{ prefix }}/story/{{ story.id }}/export">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="previews" value="1">
+    <label><input type="checkbox" name="captions" value="date"> Дата</label>
+    <label><input type="checkbox" name="captions" value="name"> Имя файла</label>
+    <label><input type="checkbox" name="captions" value="reason"> Причина отбора</label>
+    <label><input type="checkbox" name="captions" value="manual"> Ручной выбор</label>
+    <label><input type="checkbox" name="for_sharing" value="1"> Для передачи</label>
+    <label>Бюджет в МБ <input type="number" name="budget_mb" min="1" max="256" value="25"></label>
+    <button>Выпустить галерею</button>
+  </form>
+</details>
 
 <div class="grid">
   {% for item in items %}
@@ -58,14 +77,8 @@
       {%- if item.source == "manual" %} <span class="pill">выбран человеком</span>
       {%- endif %}</span>
     <span class="muted">{{ (item.taken_at or "")[:19] | replace("T", " ") }}</span>
-    <span class="muted">{{ item.reason }}</span>
-    <form method="post" action="{{ prefix }}/story/{{ story.id }}/replace">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="position" value="{{ item.position }}">
-      <input type="text" name="media" placeholder="id кадра" size="8"
-             inputmode="numeric" required>
-      <button>Заменить</button>
-    </form>
+    <p class="story-reason muted">{{ item.reason }}</p>
+    <a href="{{ prefix }}/story/{{ story.id }}/pick/{{ item.position }}">Подобрать замену</a>
     {% if item.source == "manual" %}
     <form method="post" action="{{ prefix }}/story/{{ story.id }}/unpin">
       <input type="hidden" name="csrf" value="{{ csrf }}">

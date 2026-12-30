@@ -7,7 +7,7 @@
 {% import "_grid.html" as ui %}
 {% import "_actions.html" as act %}
 {% block main %}
-<h2>Вероятно размытые</h2>
+<h2>Вероятно размытые{% if total is not none %} · {{ total }}{% endif %}</h2>
 <p class="muted">
   Порядок по возрастанию сводной оценки: чем выше кадр, тем меньше в нём резких
   деталей. Оценка относительная — она упорядочивает кадры,
@@ -18,12 +18,13 @@
 
 <form method="post" action="{{ prefix }}/trash/send">
   <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="origin" value="{{ current_url }}">
   {{ ui.grid(items, prefix, empty="Резкость ещё не считалась", show_score=true,
              select=("media" if items else none)) }}
   {% if items %}{{ act.trash_submit(prefix, "blur") }}{% endif %}
 </form>
 
-{{ ui.pager(prefix ~ "/blur", "", offset, limit, total) }}
+{{ ui.cursor_pager(prefix ~ "/blur", "", previous, following) }}
 
 {% if series %}
 <h2>Серии кадров ({{ series | length }})</h2>

@@ -13,9 +13,9 @@ from __future__ import annotations
 import os
 import stat
 from dataclasses import dataclass, field
-from fnmatch import fnmatch
+from fnmatch import fnmatchcase
 
-from .. import paths
+from .. import _paths_posix, paths
 from ..archivegate import to_fs
 
 FILE_ATTRIBUTE_HIDDEN = 0x2
@@ -55,12 +55,13 @@ class Walker:
     def __init__(self, root: str, *, exclude_dirs=(), exclude_globs=()) -> None:
         self.root = paths.normalize(root)
         self.root_extended = paths.extended(self.root)
-        self.exclude_dirs = {name.lower() for name in exclude_dirs}
-        self.exclude_globs = tuple(exclude_globs)
+        self.exclude_dirs = {name.casefold() for name in exclude_dirs}
+        self.exclude_globs = tuple(pattern.casefold() for pattern in exclude_globs)
         self.stats = WalkStats()
 
     def is_service_name(self, name: str) -> bool:
-        return any(fnmatch(name, pattern) for pattern in self.exclude_globs)
+        key = name.casefold()
+        return any(fnmatchcase(key, pattern) for pattern in self.exclude_globs)
 
     def absolute(self, rel_path: str) -> str:
         """Путь для собственных обращений — всегда в префиксной форме.
@@ -77,12 +78,22 @@ class Walker:
         return os.path.join(self.root, to_fs(rel_path))
 
     def __iter__(self):
+        mounts = ()
+        root_device = None
+        if os.name != "nt":
+            try:
+                root_device = os.stat(self.root_extended).st_dev
+                mounts = _paths_posix.mount_points()
+            except OSError as exc:
+                self.stats.access_errors.append((".", exc))
+                return
         stack: list[tuple[str, str]] = [(self.root_extended, "")]
         while stack:
             abs_dir, rel_dir = stack.pop()
             self.stats.directories += 1
             try:
-                entries = sorted(os.scandir(abs_dir), key=lambda e: e.name)
+                with os.scandir(abs_dir) as entries_handle:
+                    entries = sorted(entries_handle, key=lambda e: e.name)
             except OSError as exc:
                 self.stats.access_errors.append((rel_dir or ".", exc))
                 continue
@@ -101,27 +112,28 @@ class Walker:
                 # `S_ISLNK` симлинк на файл попал бы в индекс обычным кадром, а
                 # симлинк на каталог — кадром, который не открывается. Обещание
                 # «ссылки не раскрываются» обязано выполняться на обеих системах.
-                if attrs & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+                if attrs & (FILE_ATTRIBUTE_RECALL_ON_OPEN
+                            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS):
+                    self.stats.cloud_placeholders += 1
+                    yield Entry(rel, STATE_CLOUD_PLACEHOLDER, size=st.st_size,
+                                mtime_ns=st.st_mtime_ns, attributes=attrs)
+                    continue
+
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode)
+                        or (root_device is not None
+                            and (st.st_dev != root_device or entry.path in mounts))):
                     self.stats.reparse += 1
                     yield Entry(rel, STATE_SKIPPED_REPARSE, attributes=attrs,
                                 reparse_tag=getattr(st, "st_reparse_tag", None))
                     continue
 
-                if entry.is_dir(follow_symlinks=False):
+                if stat.S_ISDIR(st.st_mode):
                     hidden_system = (attrs & FILE_ATTRIBUTE_HIDDEN
                                      and attrs & FILE_ATTRIBUTE_SYSTEM)
-                    if entry.name.lower() in self.exclude_dirs or hidden_system:
+                    if entry.name.casefold() in self.exclude_dirs or hidden_system:
                         self.stats.skipped_service_dirs += 1
                         continue
                     stack.append((entry.path, rel))
-                    continue
-
-                if attrs & (FILE_ATTRIBUTE_RECALL_ON_OPEN
-                            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS):
-                    # Чтение заглушки инициирует скачивание из облака — не читаем.
-                    self.stats.cloud_placeholders += 1
-                    yield Entry(rel, STATE_CLOUD_PLACEHOLDER, size=st.st_size,
-                                mtime_ns=st.st_mtime_ns, attributes=attrs)
                     continue
 
                 if self.is_service_name(entry.name):
@@ -130,6 +142,7 @@ class Walker:
                                 mtime_ns=st.st_mtime_ns, attributes=attrs)
                     continue
 
-                self.stats.files += 1
-                yield Entry(rel, STATE_FILE, size=st.st_size,
-                            mtime_ns=st.st_mtime_ns, attributes=attrs)
+                if stat.S_ISREG(st.st_mode):
+                    self.stats.files += 1
+                    yield Entry(rel, STATE_FILE, size=st.st_size,
+                                mtime_ns=st.st_mtime_ns, attributes=attrs)

@@ -9,9 +9,12 @@ r"""Общее для всех маршрутов: разбор параметр
 from __future__ import annotations
 
 import math
+import json
 import re
 import sqlite3
-from urllib.parse import quote
+from calendar import monthrange
+from contextlib import closing
+from urllib.parse import quote, urlencode
 
 from fastapi import Request
 
@@ -79,6 +82,39 @@ def archive_of(request: Request, archive_id: str) -> Archive:
     return archive
 
 
+def reconcile_preview(request: Request, item: Archive, source: str, month: str):
+    from ... import reconcile  # noqa: PLC0415
+
+    app = application(request)
+    external = app.archive(source)
+    if item.scratch or external is None or not external.scratch or not external.exists:
+        raise Denied(400, "Выберите проиндексированный временный архив")
+    try:
+        period = reconcile.check_month(month)
+    except reconcile.RangeError as exc:
+        raise Denied(400, str(exc)) from exc
+    year, number = map(int, period.split("-"))
+    known, coverage = set(), []
+    for own in app.ordered:
+        if own.scratch or not own.exists:
+            continue
+        with closing(own.read_only()) as conn:
+            conn.execute("BEGIN")
+            known.update(reconcile.own_hashes(conn))
+            coverage.append({"archive": own.title, **reconcile.own_coverage(conn)})
+    with closing(external.read_only()) as conn:
+        conn.execute("BEGIN")
+        found = reconcile.compare(
+            conn, known, source=str(external.config.archive.path), first_day=period + "-01",
+            last_day=f"{period}-{monthrange(year, number)[1]:02d}")
+        stamp, _ = reconcile.fingerprint(conn)
+    result = {key: [(row["id"], row["sha256"]) for row in getattr(found, key)]
+              for key in ("exact", "new", "unverifiable", "undated")}
+    payload = json.dumps(("reconcile", item.id, external.id, period, stamp, coverage, result),
+                         ensure_ascii=False, separators=(",", ":")).encode()
+    return found, coverage, stamp, payload
+
+
 def sort_of(request: Request) -> str:
     value = request.query_params.get("sort", queries.SORT_TIME)
     return queries.SORT_BLUR if value == queries.SORT_BLUR else queries.SORT_TIME
@@ -98,6 +134,54 @@ def _digits(raw: str) -> bool:
 def offset_of(request: Request) -> int:
     raw = request.query_params.get("offset", "0")
     return int(raw) if _digits(raw) and len(raw) <= 9 else 0
+
+
+def cursor_of(request: Request, value_type: type | None = None):
+    """Безопасное продолжение сортировки и направление отбора."""
+    previous = request.query_params.get("before")
+    raw = previous or request.query_params.get("after", "")
+    value, _, key = raw.rpartition(",") if value_type else ("", "", raw)
+    if not (_digits(key) and len(key) <= 18):
+        return None, False
+    identity = int(key)
+    if value_type is None:
+        return identity, bool(previous)
+    if not value:
+        return (None, identity), bool(previous)
+    if len(value) > 40 or not re.fullmatch(r"[0-9TtZzEe. :+\-]+", value):
+        return None, False
+    if value_type is float:
+        try:
+            value = float(value)
+        except ValueError:
+            return None, False
+        if not math.isfinite(value):
+            return None, False
+    return (value, identity), bool(previous)
+
+
+def cursor_page(rows: list[dict], *, limit: int, offset: int, cursor, reverse: bool,
+                value: str | None = None, row_id: str = "id") -> tuple[list[dict], str, str]:
+    """Страница и запросы навигации. Ошибочные и старые адреса принимают offset."""
+    items = rows[:limit]
+    if reverse:
+        items.reverse()
+
+    def token(item):
+        identity = str(item[row_id])
+        if value is None:
+            return identity
+        key = item[value]
+        return f"{key if key is not None else ''},{identity}"
+
+    previous, following = "", ""
+    if items and ((reverse and len(rows) > limit) or (cursor is not None and not reverse)):
+        previous = urlencode({"before": token(items[0])})
+    elif offset:
+        previous = urlencode({"offset": max(0, offset - limit)})
+    if items and (reverse or len(rows) > limit):
+        following = urlencode({"after": token(items[-1])})
+    return items, previous, following
 
 
 def number_of(request: Request, name: str) -> int | None:
@@ -120,9 +204,18 @@ def gallery_selection_of(request: Request, conn) -> tuple[dict, str]:
         tag = search.resolve_tag(conn, tag_key) if ENTITY_KEY.fullmatch(tag_key) else None
         if tag is None:
             raise Denied(404, "Тег не найден")
+    year = ("undated" if request.query_params.get("year") == "undated"
+            else digits_of(request, "year", 4))
+    month = digits_of(request, "month", 2)
+    people = tuple(dict.fromkeys(
+        int(value) for value in request.query_params.getlist("person")
+        if len(value) <= 9 and _digits(value) and int(value)))[:5]
     return {
-        "year": digits_of(request, "year", 4),
-        "person_id": number_of(request, "person"),
+        "year": year,
+        "month": month if year not in (None, "undated") and month and 1 <= int(month) <= 12 else None,
+        "camera": (request.query_params.get("camera") or "").strip()[:TAG_MAX] or None,
+        "person_id": people[0] if len(people) == 1 else None,
+        "person_ids": people if len(people) > 1 else (),
         "place_id": number_of(request, "place"),
         "gps": gps if gps in queries.FILTER_GPS else None,
         "significance": significance if significance in queries.FILTER_SIGNIFICANCE else None,
@@ -133,13 +226,15 @@ def gallery_selection_of(request: Request, conn) -> tuple[dict, str]:
 def gallery_query(filters: dict) -> str:
     """Действующие фильтры для навигации между галереей и картой."""
     parts = []
-    for key, name in (("year", "year"), ("person_id", "person"),
+    for key, name in (("year", "year"), ("month", "month"), ("camera", "camera"),
+                      ("person_id", "person"),
                       ("place_id", "place"), ("gps", "gps"), ("tag", "tag"),
                       ("tag_key", "tag_key"),
                       ("significance", "significance"), ("sort", "sort")):
         value = filters.get(key)
         if value:
             parts.append(f"{name}={quote(str(value))}")
+    parts.extend(f"person={person_id}" for person_id in filters.get("person_ids", ()))
     bbox = filters.get("bbox")
     if bbox:
         # Прямоугольник переживает листание, чтобы вторая страница осталась в той же области.
@@ -184,6 +279,17 @@ def coordinate(raw: str, *, required: bool = False) -> float | None:
     if number is None and required:
         raise Denied(400, "Координата не задана")
     return number
+
+
+def coordinates(latitude: str, longitude: str, combined: str) -> tuple[float, float]:
+    if not combined.strip():
+        return coordinate(latitude, required=True), coordinate(longitude, required=True)
+    from ...geo.gazetteer import parse_point  # noqa: PLC0415
+
+    point = parse_point(combined)
+    if point is None:
+        raise Denied(400, "Введите широту и долготу одной строкой, например 55.75, 37.61")
+    return point
 
 
 def distance(raw: str, *, default: float | None = None) -> float:

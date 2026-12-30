@@ -307,7 +307,7 @@ def test_host_header_check(host, ok):
     (None, None, False),
 ])
 def test_same_origin_request(origin, site, ok):
-    assert security.same_origin_request(origin, site, 8765) is ok
+    assert security.same_origin_request(origin, site, 8765, host="127.0.0.1:8765") is ok
 
 
 @pytest.mark.parametrize("host,ok", [
@@ -325,7 +325,7 @@ def test_host_header_check_with_bound_address(host, ok):
 def test_bound_address_reaches_origin_check():
     """Иначе страницы открывались бы, а любой POST отвечал 403."""
     assert security.same_origin_request("http://192.0.2.7:8765", None, 8765,
-                                        ("192.0.2.7",)) is True
+                                        ("192.0.2.7",), host="192.0.2.7:8765") is True
     assert security.same_origin_request("http://192.0.2.7:8765", None, 8765) is False
 
 

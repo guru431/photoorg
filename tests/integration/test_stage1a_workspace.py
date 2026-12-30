@@ -15,12 +15,16 @@ r"""Приёмка этапа 1a дашборда: рабочее простра
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from photoorg import db, directory, workspace
+from photoorg import cli, db, directory, privacy, workspace
 from photoorg.config import ConfigError, writable_dirs
 from photoorg.faces import identity, runner, suggest
 from photoorg.media import cache
@@ -233,6 +237,91 @@ def test_person_is_created_once_and_seen_in_every_archive(two_archives):
         # обязан означать одного человека, а не «седьмого в этой базе».
         assert row["id"] == person_id, name
         assert row["name"] == "Анна", name
+
+
+@pytest.mark.chaos
+@pytest.mark.timeout(45)
+def test_forget_resumes_after_process_death_with_web_and_suggestions(two_archives,
+                                                                   monkeypatch):
+    from photoorg.faces import people
+
+    space = two_archives["space"]
+    root = two_archives["root"]
+    configs = {name: pair[0] for name, pair in two_archives["archives"].items()}
+    handle = directory.connect(space.directory)
+    try:
+        with handle:
+            person_id = directory.add_person(handle, "Synthetic person", alias="FIXTURE")
+        identities = {}
+        for name, (config, conn) in two_archives["archives"].items():
+            directory.project(handle, conn)
+            face_id = store_face(conn, config, f"{name}-fixture.jpg", person_vector(3))
+            people.confirm(conn, face_id, person_id, keep_crops=True)
+            identities[name] = face_id
+            store_face(conn, config, f"{name}-other.jpg", person_vector(4))
+            conn.commit()
+    finally:
+        handle.close()
+
+    ready = root / "forget-paused"
+    script = """
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from photoorg import cli, workspace
+root, person_id, ready = sys.argv[1:]
+root = Path(root)
+space = workspace.load(root / 'photoorg.toml', project_root=root)
+cli.purge.replica_notices = lambda config: []
+commands = sys.modules[cli.cmd_person_forget.__module__]
+cleanup = commands._forget_archive_cache
+def after_archive(config):
+    cleanup(config)
+    if config.archive_id == 'main':
+        Path(ready).touch()
+        assert sys.stdin.buffer.read(1) == b'x'
+        os._exit(79)
+commands._forget_archive_cache = after_archive
+raise SystemExit(cli.cmd_person_forget(space.config('main'),
+                 SimpleNamespace(id=int(person_id), purge=True)))
+"""
+    with subprocess.Popen([sys.executable, "-c", script, str(root), str(person_id), str(ready)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.is_file() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.03)
+            if not ready.is_file():
+                child.kill()
+                stdout, stderr = child.communicate(timeout=5)
+                pytest.fail((stdout + stderr).decode("utf-8", "replace"))
+            for server in serve(space):
+                client = Client(server)
+                client.login()
+                status, _, _ = client.get("/a/egor/")
+                assert status == 200
+                assert cli.cmd_faces_suggest(configs["egor"], SimpleNamespace(quiet=True)) == (
+                    cli.EXIT_OK)
+            stdout, stderr = child.communicate(b"x", timeout=10)
+            assert child.returncode == 79, (stdout + stderr).decode("utf-8", "replace")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+
+    monkeypatch.setattr(cli.purge, "replica_notices", lambda config: [])
+    assert cli.cmd_person_forget(configs["main"], SimpleNamespace(id=person_id, purge=True)) == (
+        cli.EXIT_OK)
+    receipt = privacy.latest_receipt(configs["main"], person_id)
+    assert receipt and not privacy.verify_receipt(space, receipt).residue
+    assert {key: receipt["removed"][key] for key in ("assignments", "embeddings", "crops")} == {
+        "assignments": 2, "embeddings": 2, "crops": 2}
+    for name, (_, conn) in two_archives["archives"].items():
+        assert conn.execute("SELECT 1 FROM face_embeddings WHERE face_id = ?",
+                            (identities[name],)).fetchone() is None
+        assert db.integrity(conn) == (True, [])
 
 
 def test_storage_map_of_a_person_covers_every_archive(two_archives):

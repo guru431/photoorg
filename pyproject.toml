@@ -64,13 +64,14 @@ markers = [
     "models: требует загруженных моделей лиц в data/models",
     "integration: поднимает сервер/базу/ExifTool или опрашивает платформу (медленно)",
     "manual: запускается руками, в свипе не участвует",
+    "chaos: аварийное завершение процессов и инъекции отказов",
 ]
 # Канон «Тесты — единая политика» (~/.claude/CLAUDE.md): голый `pytest` = быстрый
 # набор с бюджетом 60 с. Маркеры `archive`/`models` были объявлены, но ничем не
 # исключались — из-за этого обычный прогон лез на сетевую шару: замер 2026-08-17
 # дал 31 минуту на полный набор, где шесть тестов по реальному архиву стоили
 # 100 с. Полный набор гоняет ClaudeTestSweepFull раз в неделю.
-addopts = "-m 'not integration and not archive and not models and not manual'"
+addopts = "-m 'not integration and not archive and not models and not manual and not chaos'"
 # pytest-timeout: зависший тест падает за 30 с со стеком, а не держит прогон
 timeout = 30
 # tmp_path — только у упавших тестов: три прогона по умолчанию в pytest-of-<user> забивали C: (2026-10-21)

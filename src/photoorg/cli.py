@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import argparse
-import getpass
+import io
 import json
 import logging
 import os
@@ -17,31 +17,68 @@ import socket
 import sqlite3
 import sys
 import time
-from contextlib import closing
+import uuid
+from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 
-from . import __version__, backup as backup_mod, db, dedup, directory, doctor
+from . import ageio, backup as backup_mod, db, dedup, directory, doctor
 from . import health
-from . import exifwrite, exports, faces, fileops, geo, inventory, locking, media, paths
+from . import exifwrite, exports, faces, fileops, inventory, locking, media, paths
+from . import geo as geo
 from . import privacy, purge
 from . import completeness, crossref, dependencies, quality, review, runtime
 from . import scanner, scratch
 from . import significance
 from . import stories, storyexport
-from . import passwords, trash, web
+from . import trash
+from . import web as web
 from . import worklist, workspace
-from .faces import selftest as faces_selftest  # noqa: F401 — подмодуль для faces.selftest
 from .media import packstore as cache_packstore
 from . import logging as applog
+from .cli_parser import build_parser as build_parser
+from .cli_faces import (
+    cmd_faces_selftest,
+    cmd_faces_detect,
+    cmd_faces_crops,
+    cmd_faces_attrs,
+    cmd_faces_suggest,
+    cmd_faces_cluster,
+    cmd_faces_validation_freeze,
+    cmd_faces_validation_status,
+    cmd_faces_validate,
+)
+from .cli_geo import (
+    cmd_geo_extract,
+    cmd_geo_cluster,
+    cmd_geo_build_index,
+    cmd_geo_status,
+    cmd_geo_import_tracks,
+    cmd_geo_offsets,
+    cmd_geo_offsets_set,
+    cmd_geo_zone,
+    cmd_geo_calibration,
+    cmd_geo_candidates,
+    cmd_geo_groups,
+    cmd_geo_decide,
+    cmd_geo_revoke_stale,
+    cmd_geo_place_event,
+    cmd_geo_undo_place,
+    cmd_geo_export_write_job,
+    cmd_geo_verify_write,
+    cmd_places_list,
+    cmd_places_add,
+    cmd_places_rename,
+    cmd_places_radius,
+    cmd_places_merge,
+    cmd_places_split,
+    _places_write,
+)
+from .cli_support import (EXIT_BUSY, EXIT_CONFIG, EXIT_ERROR, EXIT_INTERRUPTED, EXIT_OK,
+                          _print_rows, _progress_printer)
+from .cli_workspace import (cmd_config_check, cmd_archive_rebind, cmd_archives,
+                            cmd_serve, cmd_web_password, _select_config)
 from .config import (Config, ConfigError, check_output_target,
                      check_writable_target, load, writable_dirs)
-
-EXIT_OK = 0
-EXIT_ERROR = 1
-EXIT_CONFIG = 2
-EXIT_BUSY = 3
-EXIT_INTERRUPTED = 130
-
 
 def _output_target(config: Config, name: str, given, default: Path | None, *,
                    marker: str) -> Path:
@@ -129,6 +166,8 @@ def register_archive_root(conn, config: Config) -> int:
     """
     archive = config.archive.path
     volume = paths.volume_id(archive)
+    if volume.get("filesystem") == "autofs":
+        raise ConfigError(f"Automount ещё не подключил файловую систему архива {archive}.")
     row = conn.execute(
         "SELECT id, volume_serial, volume_label FROM archive_roots "
         "WHERE unc_path = ?", (archive,)).fetchone()
@@ -143,6 +182,7 @@ def register_archive_root(conn, config: Config) -> int:
             "действительно переехал, запись `archive_roots` меняется осознанно "
             "и вручную: молча перепривязать индекс к чужому источнику нельзя.")
     if row is None:
+        scanner.runner.check_new_archive_root(conn, archive)
         cursor = conn.execute(
             "INSERT INTO archive_roots (unc_path, host, volume_serial, volume_label, "
             "filesystem, read_only, created_at, last_seen_at) "
@@ -164,21 +204,38 @@ def register_archive_root(conn, config: Config) -> int:
 # --- doctor -----------------------------------------------------------------
 
 SYMBOL = {doctor.OK: "OK  ", doctor.WARN: "ВНИМ", doctor.FAIL: "ОТКАЗ"}
+DOCTOR_MARKER = '[\n  {\n    "format": "photoorg-doctor-v1",'
+DOCTOR_LEGACY_MARKER = '[\n  {\n    "name": "Платформа",'
 
 
 def cmd_doctor(config: Config, args: argparse.Namespace) -> int:
+    target = args.json_output
+    if target is not None:
+        try:
+            for entry in workspace.of_config(config).archives:
+                scope = config if entry.id == config.archive_id else entry.load(
+                    config.project_root)
+                check_output_target(scope, "--json-output", target,
+                                    marker=(DOCTOR_MARKER, DOCTOR_LEGACY_MARKER))
+        except (ConfigError, OSError, ValueError) as exc:
+            print(f"Отчёт doctor не сохранён: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
     checks = doctor.run(config)
     stored = _store_doctor_snapshot(config, checks)
+    if getattr(args, "redacted", False):
+        checks = doctor.redacted_checks(checks)
 
     if args.json or args.json_output is not None:
         payload = [{"name": c.name, "status": c.status, "message": c.message,
                     "details": c.details} for c in checks]
-        report = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
         if args.json:
-            print(report)
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
         else:
             try:
-                fileops.publish_text(args.json_output, report + "\n")
+                if payload:
+                    payload[0] = {"format": "photoorg-doctor-v1", **payload[0]}
+                report = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+                fileops.publish_text(target, report + "\n")
             except OSError as exc:
                 print(f"Отчёт doctor не сохранён: {exc}", file=sys.stderr)
                 return EXIT_ERROR
@@ -229,22 +286,6 @@ def _store_doctor_snapshot(config: Config, checks: list) -> bool:
 
 # --- scan -------------------------------------------------------------------
 
-def _progress_printer(quiet: bool):
-    state = {"last": 0.0}
-
-    def report(done: int, total: int) -> None:
-        if quiet:
-            return
-        now = time.monotonic()
-        if now - state["last"] < 1.0 and done < total:
-            return
-        state["last"] = now
-        share = done / total * 100 if total else 100.0
-        print(f"\r  обработано {done}/{total} ({share:.0f}%)", end="", flush=True)
-
-    return report
-
-
 def cmd_scan(config: Config, args: argparse.Namespace) -> int:
     if not config.storage.database.is_file():
         print("База не создана — запустите photoorg init", file=sys.stderr)
@@ -264,6 +305,8 @@ def cmd_scan(config: Config, args: argparse.Namespace) -> int:
         result = scanner.scan(config, conn, mode=mode, restart=args.restart,
                               progress=_progress_printer(args.quiet))
         report = scanner.write_report(config, conn, result)
+        if result.status == "completed":
+            conn.execute("PRAGMA optimize")
     except RuntimeError as exc:
         print(f"\nОтказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -612,6 +655,8 @@ def cmd_quality_analyze(config: Config, args: argparse.Namespace) -> int:
         result = quality.analyze(config, conn, restart=args.restart,
                                  progress=_progress_printer(args.quiet))
         report = quality.write_report(config, conn, result)
+        if result.status == "completed":
+            conn.execute("PRAGMA optimize")
     finally:
         conn.close()
         lock.release()
@@ -742,456 +787,6 @@ def cmd_export_candidates(config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-# --- faces ------------------------------------------------------------------
-
-def cmd_faces_selftest(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    try:
-        result, report = faces.selftest.run(
-            config, frames=args.frames, seed=args.seed,
-            progress=_progress_printer(args.quiet))
-    except faces.ModelError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if not args.quiet:
-        print()
-    passport = result["passport"]
-    print(f"Конвейер: {passport['pipeline']}, provider {passport['provider']}")
-    print(f"  детектор  {passport['detector']}  sha256:{passport['detector_sha256'][:12]}…")
-    print(f"  эмбеддер  {passport['embedder']}  sha256:{passport['embedder_sha256'][:12]}…")
-    print(f"  препроцессинг {passport['preprocessing_id']}")
-    rows = [
-        ("кадров обработано", result["processed"]),
-        ("найдено лиц", result["faces"]),
-        ("кадров без лиц", len(result["empty"])),
-        ("ошибок", len(result["errors"])),
-    ]
-    width = max(len(name) for name, _ in rows)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-    print(f"  {'секунд на кадр'.ljust(width)}  {result['per_frame']:>8.2f}")
-    print(f"    из них детекция {result['detect_seconds'] / max(1, result['processed']):.2f} с, "
-          f"эмбеддинги {result['embed_seconds'] / max(1, result['processed']):.2f} с, "
-          f"чтение и декодирование "
-          f"{(result['read_seconds'] + result['decode_seconds']) / max(1, result['processed']):.2f} с")
-    print(f"Отчёт: {report}")
-    return EXIT_OK
-
-
-def cmd_faces_detect(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="faces detect")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        if not args.quiet:
-            print("Лица ищутся в оригиналах, а не в превью: эмбеддер с входом "
-                  "112 px не должен считать лицо по достроенным пикселям. "
-                  "Это полное чтение архива.")
-        result = faces.detect_faces(config, conn, restart=args.restart,
-                                    limit=args.limit, sample=args.sample,
-                                    seed=args.seed,
-                                    progress=_progress_printer(args.quiet))
-        report = faces.runner.write_report(config, conn, result)
-    except faces.ModelError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    rows = [
-        ("отобрано кадров", counters.pending),
-        ("обработано", counters.processed),
-        ("найдено лиц", counters.faces),
-        ("кадров без лиц", counters.frames_without_faces),
-        ("вырезок сохранено", counters.crops),
-        ("вырезок не получилось", counters.crops_missing),
-        ("ручных меток переприсоединено", counters.relinked),
-        ("ручных меток осиротело", counters.orphaned),
-        ("пропущено с прежней ошибкой", counters.skipped_permanent),
-        ("ошибок", counters.errors),
-    ]
-    width = max(len(name) for name, _ in rows)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-    for name in ("high", "mid", "low"):
-        if counters.by_bin.get(name):
-            print(f"  {('лиц бина ' + name).ljust(width)}  "
-                  f"{counters.by_bin[name]:>8}")
-    if counters.orphaned:
-        print("Часть ручных меток не нашла соответствующей рамки в новой детекции: "
-              "они сохранены, но ни к какому лицу сейчас не привязаны.")
-    if counters.crops_missing:
-        print("Часть вырезок не получилась — лица без них видны в очереди как "
-              "пустые ячейки. Достроить точечно: photoorg faces crops.")
-    print("Имён этот этап не присваивает. Дальше — photoorg faces suggest.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_faces_crops(config: Config, args: argparse.Namespace) -> int:
-    """Достройка вырезок, пропавших при детекции. Ни одного лица не пересчитывает."""
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="faces crops")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        counters = faces.runner.backfill_crops(
-            config, conn, limit=args.limit,
-            progress=_progress_printer(args.quiet))
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    _print_rows([
-        ("лиц без вырезки", counters.faces),
-        ("кадров прочитано", counters.media),
-        ("вырезок достроено", counters.restored),
-        ("осталось пустыми", counters.still_empty),
-        ("ошибок чтения и записи", counters.errors),
-        ("секунд", counters.seconds),
-    ])
-    print("Лица, по которым уже принято решение, сюда не входят: их вырезка "
-          "удалена намеренно, и восстанавливать её нельзя.")
-    if counters.still_empty:
-        print("Часть рамок пуста и после повтора — это вырожденная геометрия, "
-              "а не сбой записи.")
-    return EXIT_OK
-
-
-def cmd_faces_attrs(config: Config, args: argparse.Namespace) -> int:
-    """Оценка возраста и пола по всем найденным лицам (этап 6в)."""
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="faces attrs")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        if not args.quiet:
-            print("Возраст и пол считаются по оригиналам: в превью медианное лицо "
-                  "архива меньше входа модели, и оценка описывала бы работу "
-                  "ресемплера. Это полное чтение кадров с лицами.")
-        result = faces.attr_runner.estimate_attributes(
-            config, conn, restart=args.restart, limit=args.limit,
-            progress=_progress_printer(args.quiet))
-        report = faces.attr_runner.write_report(config, conn, result)
-    except faces.ModelError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    _print_rows([
-        ("отобрано кадров", counters.pending),
-        ("обработано", counters.analyzed),
-        ("лиц рассмотрено", counters.faces),
-        ("с оценкой", counters.estimated),
-        ("рамка мельче порога", counters.too_small),
-        ("мужчин", counters.by_gender.get(faces.attrs.GENDER_MALE, 0)),
-        ("женщин", counters.by_gender.get(faces.attrs.GENDER_FEMALE, 0)),
-        ("пропущено с прежней ошибкой", counters.skipped_permanent),
-        ("ошибок", counters.errors),
-    ])
-    print("Возраст и пол — оценка модели, а не факт о человеке: в интерфейсе они "
-          "сортируют список кандидатов и никого из него не удаляют.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_faces_suggest(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="faces suggest")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        result = faces.suggest.run(config, conn,
-                                   progress=_progress_printer(args.quiet))
-        report = faces.suggest.write_report(config, conn, result)
-        waiting = conn.execute(
-            "SELECT COUNT(*) AS n FROM face_detections").fetchone()["n"]
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    rows = [
-        ("людей в справочнике", counters.people),
-        ("возрастных интервалов", counters.intervals),
-        ("прототипов", counters.prototypes),
-        ("пробелов покрытия", counters.gaps),
-        ("лиц рассмотрено", counters.candidates),
-        ("зона пакетного подтверждения", counters.batch),
-        ("предложено к просмотру", counters.suggested),
-        ("не опознано", counters.unknown),
-        ("подавлено отрицаниями", counters.suppressed),
-    ]
-    width = max(len(name) for name, _ in rows)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-    if not counters.prototypes:
-        print(f"Прототипов нет, поэтому ни одно из {waiting} найденных лиц не "
-              "рассматривалось. Заведите людей (photoorg person add) и отметьте "
-              "эталонные лица в интерфейсе: без ручных эталонов интервал остаётся "
-              "пробелом покрытия — сам себя система не подтверждает.")
-        print("Если разметка велась названиями кластеров, эталонов у неё нет по "
-              "устройству: такие подтверждения считаются догадками системы. "
-              "Разрешить брать их в эталоны — photoorg person prototype --all.")
-    print("Предложение — это предположение. Имя становится фактом только после "
-          "подтверждения человеком.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_faces_cluster(config: Config, args: argparse.Namespace) -> int:
-    """Группировка похожих лиц: развёртка порогов либо полный прогон.
-
-    Развёртка ничего не пишет в базу, кроме записи о прогоне, и потому может
-    запускаться сколько угодно раз. Полный прогон переписывает кластеры целиком
-    и не трогает ни одного подтверждения: у кластера нет собственного
-    человеческого состояния.
-    """
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-    if not args.sweep and args.eps is None:
-        print("Отказ: укажите --eps из отчёта развёртки либо запустите --sweep. "
-              "Порог кластеризации — свойство архива, а не константа: выбранный "
-              "на глаз даёт либо сорок тысяч одиночек, либо три кома, в которых "
-              "интерфейс бесполезен.", file=sys.stderr)
-        return EXIT_ERROR
-
-    eps_values = faces.cluster.SWEEP_EPS
-    if args.eps_list:
-        try:
-            eps_values = tuple(float(item) for item in args.eps_list.split(","))
-        except ValueError:
-            print(f"Отказ: --eps-list ждёт числа через запятую, получено "
-                  f"{args.eps_list!r}", file=sys.stderr)
-            return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="faces cluster")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        if args.sweep:
-            result = faces.cluster.sweep(
-                config, conn, eps_values=eps_values, sample=args.sample,
-                min_samples=args.min_samples, rebuild_cache=args.rebuild_cache,
-                progress=_progress_printer(args.quiet))
-            report = faces.cluster.write_sweep_report(config, result)
-        else:
-            result = faces.cluster.run(
-                config, conn, eps=args.eps, min_samples=args.min_samples,
-                rebuild_cache=args.rebuild_cache,
-                progress=_progress_printer(args.quiet))
-            report = faces.cluster.write_report(config, result)
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    if args.sweep:
-        print(f"Развёртка #{result.run_id}: лиц {result.faces}, в выборке "
-              f"{result.sample}, {result.seconds} с")
-        print("   eps  кластеров  в кластерах    шум  одиночек  крупнейший  чистота")
-        for point in result.points:
-            purity = point.quality.get("purity")
-            print(f"  {point.eps:>4}  {point.clusters:>9}  {point.clustered:>11}  "
-                  f"{point.noise:>5}  {point.singletons:>8}  {point.largest:>10}  "
-                  + (f"{purity:>7.3f}" if purity is not None else "      —"))
-        if not result.labelled:
-            print("Ручных меток нет, поэтому чистота не измерена: распределения "
-                  "показывают только крайние режимы. Разметьте десяток крупнейших "
-                  "кластеров и повторите развёртку — пересчёт не отменяет "
-                  "подтверждений.")
-        print(f"Отчёт: {report}")
-        return EXIT_OK
-
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, eps {result.eps}, "
-          f"{counters.seconds} с")
-    _print_rows([
-        ("лиц рассмотрено", counters.faces),
-        ("кластеров", counters.clusters),
-        ("лиц в кластерах", counters.clustered),
-        ("вне кластеров", counters.noise),
-        ("крупнейший кластер", counters.largest),
-    ])
-    print("Кластер — предположение, а не имя. Подтверждайте пачками в интерфейсе: "
-          "/faces/clusters.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_faces_validation_freeze(config: Config, args: argparse.Namespace) -> int:
-    """Фиксирует разделение на калибровку и проверку до начала разметки."""
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="validation freeze")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        # Пересечение считается до открытия записи: чтение чужих баз идёт
-        # отдельными соединениями, и держать на это время транзакцию своей
-        # незачем.
-        space = workspace.of_config(config)
-        shared = crossref.shared_with_others(conn, space, config.archive_id)
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            result = faces.validation.freeze(conn, shared=shared)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-    except (review.ReviewError, crossref.ArchiveUnreadable) as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    finally:
-        conn.close()
-        lock.release()
-
-    print(f"Манифест зафиксирован {result.frozen_at}")
-    _print_rows([
-        ("кадров в манифесте", result.media),
-        ("групп разделения", result.groups),
-        ("отложено групп", result.held_groups),
-        ("отложено кадров", result.held_media),
-        ("групп слито сериями", result.merged_by_series),
-    ])
-    print(f"Отпечаток: {result.manifest_hash}")
-    print("Разделение идёт по событию (папке архива), расширенному сериями: кадры "
-          "одной серии не могут оказаться по разные стороны, иначе проверочное "
-          "лицо оказалось бы копией обучающего.")
-    if len(space.archives) > 1:
-        print(f"Архивов в пространстве {len(space.archives)}, общего содержимого "
-              "между ними нет — разбиение верно для пространства целиком.")
-    return EXIT_OK
-
-
-def cmd_faces_validation_status(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        data = faces.validation.summary(conn)
-    finally:
-        conn.close()
-
-    if not data["media"]:
-        print("Проверочная выборка не зафиксирована. Метрики распознавания "
-              "считаться не будут: photoorg faces validation freeze.")
-        return EXIT_OK
-    print(f"Манифест от {data['frozen_at']}, отпечаток {data['manifest_hash']}")
-    _print_rows([
-        ("кадров в манифесте", data["media"]),
-        ("групп разделения", data["groups"]),
-        ("отложено кадров", data["held"]),
-    ])
-    return EXIT_OK
-
-
-def cmd_faces_validate(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        result = faces.suggest.SuggestResult(
-            run_id=None, status="completed",
-            counters=faces.suggest.SuggestCounters(),
-            validation=faces.suggest.validate(conn))
-        report = faces.suggest.write_report(config, conn, result)
-    finally:
-        conn.close()
-
-    data = result.validation
-    if data.get("refused"):
-        print(f"Отказ: {data['refused']}", file=sys.stderr)
-        print(f"Отчёт: {report}")
-        return EXIT_ERROR
-    print(f"Манифест проверочной выборки: {data['manifest_hash']}")
-    print(f"Прототипов: {data['prototypes']}, отложено для проверки: "
-          f"{data['holdout']}, дистракторов: {data['distractors']}")
-    if not data["distractors"]:
-        print("Дистракторов нет — ложное принятие чужого не оценивается вовсе.")
-    print("Отрицаний, попадающих в зону пакетного подтверждения: "
-          f"{data['rejections_in_batch']}")
-    print("Автоматическое подтверждение: "
-          + ("измерений достаточно, чтобы его рассматривать"
-             if data["auto_confirm_allowed"] else "не разрешено"))
-    print(f"Отчёт: {report}")
-    return EXIT_OK
-
-
 # --- person -----------------------------------------------------------------
 
 def _person_write(config: Config, operation):
@@ -1212,13 +807,26 @@ def cmd_person_add(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
     space = workspace.of_config(config)
     try:
-        person_id = _person_write(config, lambda conn: faces.people.add_person(
-            conn, args.name, alias=args.alias, birth_year=args.birth_year,
-            directory=space.directory))
+        configs = privacy.archive_configs(space, current=config)
+        handle = directory.connect(space.directory)
+        try:
+            with directory.write_transaction(handle):
+                person_id = directory.add_person(handle, args.name, alias=args.alias,
+                                                 birth_year=args.birth_year)
+
+            def project(conn):
+                directory.project(handle, conn)
+                faces.people.note_added(conn, person_id)
+
+            for archive_config in configs:
+                if privacy.person_catalog_exists(archive_config):
+                    _person_write(archive_config, project)
+        finally:
+            handle.close()
     except locking.LockBusy as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_BUSY
-    except review.ReviewError as exc:
+    except (review.ReviewError, purge.PurgeError, sqlite3.Error) as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
     print(f"Добавлен человек #{person_id}")
@@ -1268,12 +876,22 @@ def cmd_person_forget(config: Config, args: argparse.Namespace) -> int:
 
     space = workspace.of_config(config)
     try:
-        with locking.WriterLock(space.directory.with_name("person-forget.lock"),
-                                purpose="person forget"):
+        with directory.write_lock(space.directory, purpose="person forget"):
             return _forget_person(config, space, args.id)
     except locking.LockBusy as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_BUSY
+
+
+_FORGET_COUNT_FIELDS = ("assignments", "prototypes", "embeddings", "crops",
+                        "attributes", "cached_prototypes")
+
+
+def _read_forget_counts(value) -> dict[str, int]:
+    if (not isinstance(value, dict) or set(value).difference(_FORGET_COUNT_FIELDS)
+            or any(type(count) is not int or count < 0 for count in value.values())):
+        raise ValueError("счётчики удаления должны быть неотрицательными целыми")
+    return value
 
 
 def _forget_person(config: Config, space, person_id: int) -> int:
@@ -1293,12 +911,12 @@ def _forget_person(config: Config, space, person_id: int) -> int:
         else:
             replicas.extend(f"архив {entry.id}: {notice}" for notice in notices)
 
-    totals = dict.fromkeys(("assignments", "prototypes", "embeddings", "crops",
-                            "attributes", "cached_prototypes"), 0)
+    totals = dict.fromkeys(_FORGET_COUNT_FIELDS, 0)
     identities = {}
     handle = directory.connect(space.directory)
     try:
         try:
+            handle.execute("BEGIN IMMEDIATE")
             state = directory.plan_forget(handle, person_id, archive_ids=list(space.ids),
                                           replicas=replicas)
         except directory.DirectoryError as exc:
@@ -1318,11 +936,11 @@ def _forget_person(config: Config, space, person_id: int) -> int:
             if target.detail and target.detail.startswith("{"):
                 try:
                     metadata = json.loads(target.detail)
-                    removed = metadata["removed"]
-                    if (not isinstance(removed, dict)
-                            or any(type(value) is not int or value < 0
-                                   for value in removed.values())):
-                        raise ValueError("счётчики удаления должны быть неотрицательными целыми")
+                    _read_forget_counts(metadata["removed"])
+                    if "operation" in metadata:
+                        operation = metadata["operation"]
+                        if not isinstance(operation, str) or uuid.UUID(hex=operation).hex != operation:
+                            raise ValueError("недопустимый идентификатор операции удаления")
                 except (ValueError, KeyError, TypeError) as exc:
                     print(f"Отказ: повреждены счётчики цели {target.target}: {exc}",
                           file=sys.stderr)
@@ -1353,11 +971,21 @@ def _forget_person(config: Config, space, person_id: int) -> int:
                         for target in (archive_target, cache_target):
                             directory.mark_forgotten(handle, person_id, target, state="pending")
                         handle.commit()
+                    operation = metadata.get("operation")
+                    if operation is None:
+                        operation = metadata["operation"] = uuid.uuid4().hex
+                        # Место назначения должно знать ключ до коммита удаления
+                        # в другой базе. После аварии оно прочитает тот же итог.
+                        directory.mark_forgotten(
+                            handle, person_id, archive_target, state="pending",
+                            detail=json.dumps(metadata, ensure_ascii=False))
+                        handle.commit()
                     result = _person_write(archive_config, lambda conn: _forget_catalog_person(
-                        conn, archive_config, person_id, binding))
-                    if result is not None:
-                        for key in totals:
-                            removed[key] = removed.get(key, 0) + getattr(result, key)
+                        conn, archive_config, person_id, binding, operation))
+                    for key, count in result.items():
+                        removed[key] = removed.get(key, 0) + count
+                    del metadata["operation"]
+                    _forget_archive_cache(archive_config)
                 metadata.pop("error", None)
                 directory.mark_forgotten(handle, person_id, archive_target,
                                          detail=json.dumps(metadata, ensure_ascii=False))
@@ -1387,7 +1015,31 @@ def _forget_person(config: Config, space, person_id: int) -> int:
             directory.mark_forgotten(handle, person_id, "directory", state="failed")
         else:
             directory.drop_person(handle, person_id)
-            directory.mark_forgotten(handle, person_id, "directory")
+            handle.commit()
+            try:
+                _scrub_forget_pages(handle)
+            except (sqlite3.Error, review.ReviewError) as exc:
+                print(f"Отказ справочника: {exc}", file=sys.stderr)
+                directory.mark_forgotten(handle, person_id, "directory", state="failed")
+            else:
+                directory.mark_forgotten(handle, person_id, "directory")
+        handle.commit()
+        for archive_id in progress:
+            archive_target, cache_target = f"archive:{archive_id}", f"cache:{archive_id}"
+            checked = directory.forget_state(handle, person_id)
+            if not {archive_target, cache_target} <= {
+                target.target for target in checked.targets if target.state == "done"
+            }:
+                continue
+            archive_config = archive_configs[archive_id]
+            try:
+                if (privacy.person_catalog_exists(archive_config)
+                        and privacy.archive_person_remains(archive_config, person_id)):
+                    raise review.ReviewError("в архиве ещё есть данные человека")
+            except (OSError, sqlite3.Error, review.ReviewError) as exc:
+                print(f"Отказ архива {archive_id}: {exc}", file=sys.stderr)
+                directory.mark_forgotten(handle, person_id, archive_target, state="pending")
+                directory.mark_forgotten(handle, person_id, cache_target, state="pending")
         handle.commit()
         state = directory.forget_state(handle, person_id)
     finally:
@@ -1436,29 +1088,83 @@ def _forget_person(config: Config, space, person_id: int) -> int:
     return EXIT_ERROR
 
 
-def _forget_catalog_person(conn, config: Config, person_id: int, binding: dict | None):
+def _forget_catalog_person(conn, config: Config, person_id: int, binding: dict | None,
+                           operation: str) -> dict[str, int]:
     directory.check_forget_target(conn, person_id, binding)
+    ledger = f"forget-counts:{operation}"
+    saved = db.get_state(conn, ledger)
+    counts = _read_forget_counts(json.loads(saved)) if saved is not None else {}
     if faces.people.person(conn, person_id) is None:
         faces.people.forget_history(conn, person_id)
-        return None
+        return counts
     crops = media.cache.face_crops_root(config.storage.cache)
     attached = (cache_packstore.attach(config) if media.cache.store(crops) is None
                 else None)
     try:
-        return faces.people.forget(conn, person_id, purge=True,
-                                   crops_root=crops, cache_root=config.storage.cache)
+        forgotten = faces.people.forget(conn, person_id, purge=True,
+                                        crops_root=crops, cache_root=config.storage.cache)
+        for field in _FORGET_COUNT_FIELDS:
+            counts[field] = counts.get(field, 0) + getattr(forgotten, field)
+        db.set_state(conn, ledger, json.dumps(counts))
+        return counts
     finally:
         if attached is not None:
             media.cache.forget_store(attached)
             attached.close()
 
 
+def _scrub_forget_pages(conn) -> None:
+    # `secure_delete` действует на новые операции. VACUUM также убирает байты,
+    # которые попали в свободные страницы до его включения.
+    conn.execute("VACUUM")
+    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+        raise review.ReviewError("WAL занят читающей транзакцией")
+
+
+def _forget_archive_cache(config: Config) -> None:
+    """Проверяет отложенные физические удаления под тем же замком каталога."""
+    with locking.WriterLock(config.storage.lock_file, purpose="person"):
+        conn = db.connect(config.storage.database)
+        crops = media.cache.face_crops_root(config.storage.cache)
+        previous = media.cache.store(crops)
+        attached = None
+        try:
+            index = cache_packstore.index_path(config)
+            try:
+                index.stat()
+            except FileNotFoundError:
+                blind = media.cache.blind_kinds(config.storage.cache, {media.cache.KIND_FACE_CROPS})
+                if blind:
+                    raise review.ReviewError(blind[media.cache.KIND_FACE_CROPS]) from None
+            else:
+                attached = cache_packstore.attach(config, writable=True)
+            media.cache.sweep_deletions(conn, config.storage.cache,
+                                        previews_root=config.storage.previews,
+                                        kind=media.cache.KIND_FACE_CROPS)
+            if privacy.pending_face_crops(conn):
+                raise review.ReviewError("в очереди остались удаления вырезок лиц")
+            if attached is not None and attached.has_dead_space(media.cache.KIND_FACE_CROPS):
+                compacted = attached.compact(media.cache.KIND_FACE_CROPS, all_waste=True)
+                if compacted["failed"] or attached.has_dead_space(media.cache.KIND_FACE_CROPS):
+                    raise review.ReviewError("в контейнерах остались удалённые вырезки лиц")
+            if privacy.crop_pack_residue(config):
+                raise review.ReviewError("найдены контейнеры с непроверенными остатками вырезок")
+            faces.embcache.clear(config.storage.cache)
+            _scrub_forget_pages(conn)
+        finally:
+            conn.close()
+            if attached is not None:
+                media.cache.forget_store(attached)
+                attached.close()
+                if previous is not None:
+                    media.cache.set_store(previous)
+
+
 def cmd_person_confirm_forget(config: Config, args: argparse.Namespace) -> int:
     """Ручное закрытие цели удаления, до которой приложение не дотягивается."""
     space = workspace.of_config(config)
     try:
-        with locking.WriterLock(space.directory.with_name("person-forget.lock"),
-                                purpose="person confirm-forget"):
+        with directory.write_lock(space.directory, purpose="person confirm-forget"):
             return _confirm_forget(config, space, args)
     except locking.LockBusy as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
@@ -1573,6 +1279,7 @@ def cmd_person_circle(config: Config, args: argparse.Namespace) -> int:
     space = workspace.of_config(config)
     handle = directory.connect(space.directory)
     try:
+        handle.execute("BEGIN IMMEDIATE")
         row = directory.person(handle, args.id)
         if row is None:
             print(f"Отказ: человека #{args.id} нет в справочнике", file=sys.stderr)
@@ -1650,8 +1357,9 @@ def cmd_faces_lab(config: Config, args: argparse.Namespace) -> int:
 
     conn = db.connect(config.storage.database, read_only=True)
     try:
-        current = faces.lab.measure(conn, worst=0)
-        rows = [] if current.get("refused") else faces.lab.sweep(conn)
+        samples = faces.lab.score_samples(conn)
+        current = faces.lab.measure(conn, worst=0, samples=samples, compute_curve=False)
+        rows = [] if current.get("refused") else faces.lab.sweep(conn, samples=samples)
         past = faces.lab.history(conn, limit=5)
     finally:
         conn.close()
@@ -1745,561 +1453,6 @@ def cmd_significance_list(config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-# --- geo --------------------------------------------------------------------
-
-def cmd_geo_extract(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="geo extract")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        if not args.quiet:
-            print("Читаются только файлы, у которых координаты уже видел этап 2: "
-                  "вопрос этого прохода не «есть ли координата», а чем она "
-                  "является — показаниями приёмника или дописанной в 2018 году.")
-        result = geo.extract(config, conn, restart=args.restart,
-                             progress=_progress_printer(args.quiet))
-        report = geo.write_extract_report(config, conn, result)
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    rows = [
-        ("отобрано файлов", counters.pending),
-        ("прочитано", counters.read),
-        ("импортировано координат", counters.imported),
-        ("родной GPS", counters.exif),
-        ("геотегированы постфактум (2018)", counters.legacy),
-        ("высот отброшено", counters.altitude_dropped),
-        ("со временем GPS", counters.with_gps_datetime),
-        ("координат уже нет в файле", counters.without_gps),
-        ("непригодных координат", counters.invalid),
-        ("ручных значений сохранено", counters.manual_kept),
-        ("ошибок", counters.errors),
-    ]
-    width = max(len(name) for name, _ in rows)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-    if counters.altitude_dropped:
-        # Знак «минус» (U+2212) здесь недопустим: консоль Windows в cp1251 его
-        # не кодирует и команда падает на печати итогов уже после работы.
-        print("Высота файлов кампании 2018 не импортирована: измерено "
-              "-9879…+10711 м. Очистка её в оригиналах — этап 7б.4.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_geo_cluster(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="geo cluster")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        result = geo.cluster(config, conn, eps_m=args.eps,
-                             min_samples=args.min_samples,
-                             progress=_progress_printer(args.quiet))
-        report = geo.write_cluster_report(config, conn, result)
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    rows = [
-        ("точек с координатами", counters.points),
-        ("ручных мест", counters.manual_places),
-        ("попало в ручные места", counters.in_manual_place),
-        ("попало в прежние места", counters.in_existing_place),
-        ("кластеризовано", counters.clustered),
-        ("шум (места нет)", counters.noise),
-        ("новых мест", counters.new_places),
-        ("прежних мест переиспользовано", counters.reused_places),
-        ("мест закрыто (без фотографий)", counters.retired_places),
-        ("сменило место", counters.moved),
-        ("геокодировано мест", counters.geocoded),
-        ("ручных привязок сохранено", counters.manual_memberships),
-    ]
-    width = max(len(name) for name, _ in rows)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-    for note in result.notes:
-        print(note)
-    print("Привязка к вычисленному месту — предположение; подтверждены только "
-          "ручные места и ручные привязки.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_geo_build_index(config: Config, args: argparse.Namespace) -> int:
-    """Индекс географических названий из справочника GeoNames.
-
-    Индекс общий на рабочее пространство и лежит рядом со справочником, а не в
-    базе архива: он производен от файлов дампа, и копия в каждой архивной базе
-    означала бы несколько состояний одного факта.
-    """
-    from .geo import gazetteer  # noqa: PLC0415 — нужен только этой команде
-
-    try:
-        result = gazetteer.build(config.storage.geodata, force=args.force)
-    except gazetteer.IndexMissing as exc:
-        print(f"Индекс не собран: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if not result["built"]:
-        print(f"Индекс уже собран по этому дампу: {result['features']} мест, "
-              f"{result['names']} названий. Пересобрать — --force.")
-        return EXIT_OK
-    print(f"Индекс собран: {result['features']} мест, {result['names']} названий "
-          f"на кириллице и латинице.")
-    print(f"Набор данных: {result['dataset']}")
-    print("Улиц и домов в нём нет — GeoNames содержит населённые пункты.")
-    return EXIT_OK
-
-
-def cmd_geo_status(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        summary = geo.status_summary(conn)
-        rows = geo.coverage(conn)
-        stale = geo.candidates.summary(conn)
-    finally:
-        conn.close()
-
-    print(f"Файлов проиндексировано: {summary['files']}")
-    print(f"  с координатами         {summary['points']:>8}")
-    print(f"  из них 2018 (по треку) {summary['legacy']:>8}")
-    print(f"  без координат          {summary['files'] - summary['points']:>8}")
-    print(f"Мест: {summary['places']} (ручных {summary['manual']}), "
-          f"привязано фотографий {summary['memberships']}")
-
-    if stale["date_stale"]:
-        print(f"\nУстарело после коррекции даты: {stale['date_stale']} кандидатов, "
-              f"из них подтверждённых {stale['date_stale_confirmed']}.")
-        print("Координата и GPS-время у них вычислены из прежней даты кадра. "
-              "Запись в оригиналы заблокирована: photoorg geo revoke-stale, "
-              "затем geo candidates и подтверждение заново.")
-    print("\nПокрытие по годам:")
-    print(f"  {'год':<6} {'файлов':>8} {'с GPS':>8} {'доля':>7} {'из них 2018':>12}")
-    for row in rows:
-        total = row["total"] or 0
-        with_gps = row["with_gps"] or 0
-        share = f"{with_gps / total * 100:.0f}%" if total else "—"
-        print(f"  {(row['year'] or '—'):<6} {total:>8} {with_gps:>8} {share:>7} "
-              f"{row['legacy'] or 0:>12}")
-    return EXIT_OK
-
-
-# --- geo: внешние треки (этап 7б) -------------------------------------------
-
-def _print_rows(rows: list[tuple[str, object]]) -> None:
-    width = max((len(name) for name, _ in rows), default=0)
-    for name, value in rows:
-        print(f"  {name.ljust(width)}  {value:>8}")
-
-
-def cmd_geo_import_tracks(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    only = None
-    if args.only is not None:
-        only = [name for part in args.only.split(",") if (name := part.strip())]
-        if not only:
-            print("Отказ: --only требует хотя бы один тип источника", file=sys.stderr)
-            return EXIT_CONFIG
-
-    try:
-        with (locking.WriterLock(config.storage.lock_file, purpose="geo import-tracks"),
-              closing(db.connect(config.storage.database)) as conn):
-            result = geo.import_tracks(config, conn, only=only,
-                                       progress=_progress_printer(args.quiet))
-            report = geo.write_tracks_report(config, conn, result)
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    _print_rows([
-        ("источников", counters.sources),
-        ("прочитано записей", counters.read),
-        ("принято точек", counters.accepted),
-        ("отброшено", counters.rejected),
-        ("сдвинуто поправкой импорта", counters.shifted),
-        ("помечено дубликатами", counters.duplicates),
-        ("точек в базе (без дублей)", counters.points_total),
-        ("источников с отказом", counters.failed_sources),
-        ("источников выключено", counters.deactivated),
-        ("работают на прежних точках", counters.stale_sources),
-    ])
-    for note in result.notes:
-        print(note)
-    if counters.shifted:
-        print("Поправка времени применена на импорте: точки хранятся в настоящем "
-              "UTC, и сопоставление о дефекте источника знать не обязано. "
-              "Какому источнику и почему — в отчёте.")
-    print(f"Отчёт: {report}")
-
-    if result.status == "partial":
-        if not args.allow_stale:
-            print("\nОтказ: прогон частичный — часть источников не обновилась, и "
-                  "подбор пойдёт по устаревшему срезу трека. Устраните причину "
-                  "либо повторите с --allow-stale, если прежние точки заведомо "
-                  "годятся.", file=sys.stderr)
-            return EXIT_ERROR
-        print("\nПрогон частичный, но принят флагом --allow-stale: перечисленные "
-              "источники работают на прежних точках.")
-        return EXIT_OK
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_geo_offsets(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="geo offsets")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        result = geo.build_offsets(config, conn, solve=not args.no_solve,
-                                   progress=_progress_printer(args.quiet))
-        report = geo.write_offsets_report(config, conn, result)
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    _print_rows([
-        ("файлов со временем GPS", counters.legacy_files),
-        ("групп рассмотрено", counters.groups),
-        ("сдвигов восстановлено из EXIF", counters.recovered),
-        ("групп с родным GPS (не поправка)", counters.native_gps),
-        ("групп подобрано численно", counters.solved_groups),
-        ("из них принято", counters.solved),
-        ("отклонено: минимум плоский", counters.flat_minimum),
-        ("групп без трека", counters.no_track),
-    ])
-    if counters.flat_minimum:
-        print("Съёмка, простоявшая на месте, даёт одинаковую медиану при любом "
-              "сдвиге: для неё сдвиг не назначен, а неопределённость кандидатов "
-              "увеличена.")
-    print(f"Отчёт: {report}")
-    print("Сдвиги кампании 2018 сохранены вне файлов — до этого они существовали "
-          "в единственном экземпляре внутри самих оригиналов.")
-    return EXIT_OK
-
-
-def cmd_geo_offsets_set(config: Config, args: argparse.Namespace) -> int:
-    """Ручная поправка часов на съёмку (7б.2, способ `manual`).
-
-    Нужна там, где численный подбор бессилен: у камеры нет ни GPS-модуля, ни
-    записанного пояса, и ни один кадр съёмки координаты не имеет — подбирать не
-    от чего. Человек при этом видит ответ на гистограмме: съёмка в 09–11 по
-    часам камеры против точек трека в 06–08 UTC — это часовой пояс.
-    """
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    try:
-        seconds = review.parse_offset(args.offset)
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="geo offsets set")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        frames = geo.offsets.frames_in_scope(conn, args.scope)
-        if not frames:
-            print(f"Отказ: съёмки «{args.scope}» нет среди проиндексированных "
-                  "кадров. Ключ берётся из отчёта кандидатов или из «photoorg geo "
-                  "groups» целиком, вместе с обоими разделителями.", file=sys.stderr)
-            return EXIT_ERROR
-        _, day, camera = geo.offsets.parts_of(args.scope)
-        geo.offsets.save(conn, scope_value=args.scope, seconds=seconds,
-                         method=geo.offsets.METHOD_MANUAL, run_id=None,
-                         camera=camera, day=day, samples=frames)
-        conn.commit()
-    finally:
-        conn.close()
-        lock.release()
-
-    print(f"Поправка {review.format_offset(seconds)} сохранена на {frames} кадров съёмки "
-          f"«{args.scope}»")
-    print("Дата съёмки не изменилась: поправка применяется только ко времени "
-          "сопоставления с треком. Пересчитайте кандидатов: photoorg geo candidates")
-    return EXIT_OK
-
-
-def cmd_geo_zone(config: Config, args: argparse.Namespace) -> int:
-    """Чувствительные геозоны: перечень, добавление, удаление.
-
-    Зона правит только то, что выходит наружу, — выгрузки и карточку. Записи в
-    оригиналы она не касается: правка файлов архива идёт отдельной командой с
-    копией и откатом, и делать необратимое побочным следствием настройки показа
-    нельзя.
-    """
-    from .geo import zones as zones_mod  # noqa: PLC0415
-
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    if args.remove is not None:
-        conn = db.connect(config.storage.database)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            gone = zones_mod.remove(conn, args.remove)
-            conn.commit()
-        finally:
-            conn.close()
-        print(f"Зона {args.remove} удалена" if gone
-              else f"Зоны {args.remove} нет")
-        return EXIT_OK if gone else EXIT_ERROR
-
-    if args.name:
-        if args.at is None or args.radius is None:
-            print("Нужны --at «широта,долгота» и --radius в метрах",
-                  file=sys.stderr)
-            return EXIT_ERROR
-        try:
-            latitude, _, longitude = args.at.partition(",")
-            values = (float(latitude), float(longitude))
-        except ValueError:
-            print("--at пишется как 55.75,37.60", file=sys.stderr)
-            return EXIT_ERROR
-        conn = db.connect(config.storage.database)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            zone_id = zones_mod.add(conn, name=args.name, latitude=values[0],
-                                    longitude=values[1], radius_m=args.radius,
-                                    policy=args.policy, precision=args.precision,
-                                    note=args.note)
-            conn.commit()
-        except zones_mod.ZoneError as exc:
-            conn.rollback()
-            print(f"Отказ: {exc}", file=sys.stderr)
-            return EXIT_ERROR
-        finally:
-            conn.close()
-        print(f"Зона {zone_id} заведена: {args.name}, политика {args.policy}")
-        return EXIT_OK
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        rules = zones_mod.load(conn)
-    finally:
-        conn.close()
-    if not rules:
-        print("Чувствительных геозон нет. Завести: photoorg geo zone "
-              "--name «Дом» --at 55.75,37.60 --radius 300 --policy hide")
-        return EXIT_OK
-    print(f"{'id':>4} {'политика':<9} {'радиус':>9}  название")
-    for zone in rules:
-        print(f"{zone.id:>4} {zone.policy:<9} {zone.radius_m:>8.0f}м  {zone.name}")
-    print("\nЗона правит выгрузки и карточку. Оригинальный EXIF не меняется "
-          "никогда: для этого есть photoorg exif write с копией и откатом.")
-    return EXIT_OK
-
-
-def _hms(seconds: int) -> str:
-    """Сдвиг часов человеку: `+3:00:00`, а не 10800."""
-    sign = "-" if seconds < 0 else "+"
-    value = abs(int(seconds))
-    return f"{sign}{value // 3600}:{value % 3600 // 60:02d}:{value % 60:02d}"
-
-
-def cmd_geo_calibration(config: Config, args: argparse.Namespace) -> int:
-    """Кусочная шкала поправок часов одной камеры. Ничего не применяет.
-
-    Отчёт, а не команда: граница отрезка меняет координаты кадров, и принимать
-    её молча нельзя. Здесь видно, из чего шкала получена и что изменится, —
-    решение остаётся за человеком.
-    """
-    from .geo import calibration  # noqa: PLC0415
-
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        if not args.camera:
-            rows = calibration.cameras(conn)
-            if not rows:
-                print("Подневных поправок часов нет — выполните photoorg geo offsets")
-                return EXIT_OK
-            print(f"{'камера':<28} {'дней':>6} {'кадров':>8}  период")
-            for row in rows:
-                print(f"{row['camera']:<28} {row['days']:>6} "
-                      f"{row['samples'] or 0:>8}  {row['first_day']}…{row['last_day']}")
-            print("\nОтчёт по одной: photoorg geo calibration --camera «модель»")
-            return EXIT_OK
-        found = calibration.report(conn, args.camera, limit=args.segments,
-                                   shown=args.limit)
-    finally:
-        conn.close()
-
-    if not found.observations:
-        print(f"У камеры «{args.camera}» подневных поправок нет — сравнивать нечего")
-        return EXIT_OK
-
-    print(f"Камера: {found.camera}")
-    print(f"Наблюдений (день × папка): {len(found.observations)}")
-    print(f"Единый сдвиг сейчас: {_hms(found.single)}\n")
-
-    if not found.segments:
-        print("Отрезков со стабильным сдвигом не набралось: наблюдений мало "
-              "либо они разрознены. Единый сдвиг остаётся лучшим описанием.")
-        return EXIT_OK
-
-    print(f"{'период':<25} {'сдвиг':>10} {'дней':>6} {'кадров':>8} {'разброс':>9}")
-    for item in found.segments:
-        print(f"{item.first_day + '…' + item.last_day:<25} "
-              f"{_hms(item.seconds):>10} {item.observations:>6} "
-              f"{item.samples:>8} {_hms(item.spread):>9}")
-
-    if not found.worth_it:
-        print("\nОтрезок один: кусочная шкала здесь — тот же единый сдвиг, "
-              "записанный длиннее.")
-        return EXIT_OK
-
-    print(f"\nИзменится кадров: {found.changed_total}, останутся как были: "
-          f"{found.unchanged}")
-    if found.uncovered:
-        print(f"Наблюдений вне отрезков: {found.uncovered} — одиночные дни, о "
-              "которых шкала молчит; для них действует прежний единый сдвиг.")
-    for item in found.changed[:args.limit]:
-        print(f"  {item['day']}  {_hms(item['was'])} → {_hms(item['becomes'])}  "
-              f"{item['rel_path']}")
-    if found.changed_total > len(found.changed):
-        print(f"  … и ещё {found.changed_total - len(found.changed)}")
-    print("\nНичего не применено: команда только показывает. Поправку на съёмку "
-          "ставит photoorg geo offsets-set.")
-    return EXIT_OK
-
-
-def cmd_geo_candidates(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    lock = locking.WriterLock(config.storage.lock_file, purpose="geo candidates")
-    try:
-        lock.acquire()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-
-    conn = db.connect(config.storage.database)
-    try:
-        result = geo.build_candidates(config, conn,
-                                      progress=_progress_printer(args.quiet))
-        report = geo.write_candidates_report(config, conn, result)
-    finally:
-        conn.close()
-        lock.release()
-
-    if not args.quiet:
-        print()
-    counters = result.counters
-    print(f"Прогон #{result.run_id}: {result.status}, {counters.seconds} с")
-    _print_rows([
-        ("кадров без координат", counters.pending),
-        ("съёмок рассмотрено", counters.groups),
-        ("предложено координат", counters.suggested),
-        ("из них интерполяцией", counters.interpolated),
-        ("из них ближайшей точкой", counters.nearest),
-        ("статичных съёмок", counters.static_groups),
-        ("отказ: далеко по времени", counters.too_far_in_time),
-        ("отказ: неопределённость велика", counters.too_uncertain),
-        ("отказ: трека нет", counters.no_track),
-        ("кадров старше любого трека", counters.before_tracks_exist),
-        ("решений человека сохранено", counters.kept_decided),
-        ("изменилось во время расчёта", counters.retry_frames),
-        ("снято устаревших предложений", counters.dropped_stale),
-    ])
-    if counters.before_tracks_exist:
-        print(f"{counters.before_tracks_exist} кадров сняты раньше самого раннего "
-              "доступного трека: текущие источники не дают кандидатов. Можно "
-              "проверить другой источник либо привязать событие вручную — "
-              "photoorg geo place-event.")
-    for note in result.notes:
-        print(note)
-    print("Кандидат — предположение. Подтверждайте съёмками: photoorg serve → "
-          "Координаты, либо photoorg geo confirm <ключ>.")
-    print(f"Отчёт: {report}")
-    return EXIT_OK if result.status == "completed" else EXIT_ERROR
-
-
-def cmd_geo_groups(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        rows = geo.candidates.groups(conn, status=args.status, limit=args.limit)
-    finally:
-        conn.close()
-
-    if not rows:
-        print(f"Съёмок со статусом {args.status} нет")
-        return EXIT_OK
-    print(f"{'кадров':>7} {'неопределённость':>18} {'сдвиг часов':<28} съёмка")
-    for row in rows:
-        print(f"{row['frames']:>7} {row['best_m']:>7.0f}…{row['worst_m']:<10.0f} "
-              f"{row['offset_method'] or '—':<28} {row['group_key']}")
-    print("\nПодтвердить: photoorg geo confirm \"<ключ съёмки>\"")
-    return EXIT_OK
-
-
 def cmd_next(config: Config, args: argparse.Namespace) -> int:
     """Очередь «лучший следующий час» в терминале.
 
@@ -2344,489 +1497,6 @@ def cmd_next(config: Config, args: argparse.Namespace) -> int:
             extra = f", {worklist.human_bytes(values['bytes_freed'])} места"
         print(f"  {worklist.KIND_TITLES[kind]:<28} {values['items']:>6} шт, "
               f"{values['frames']:>7} кадров{extra}")
-    return EXIT_OK
-
-
-def cmd_geo_decide(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-    action = geo.candidates.confirm_group if args.geo_command == "confirm" \
-        else geo.candidates.reject_group
-    try:
-        count = _places_write(config, lambda conn: action(conn, args.key))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if args.geo_command == "confirm":
-        print(f"Подтверждено кадров: {count}")
-        print("Координаты записаны в базу с источником inferred-track. В оригиналы "
-              "ничего не записано: это отдельная команда geo export-write-job.")
-    else:
-        print(f"Отклонено кадров: {count}")
-    return EXIT_OK
-
-
-def cmd_geo_revoke_stale(config: Config, args: argparse.Namespace) -> int:
-    """Снимает подтверждения, устаревшие после коррекции даты кадра."""
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-    try:
-        count = _places_write(config, geo.candidates.revoke_stale)
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if not count:
-        print("Устаревших по дате подтверждений нет.")
-        return EXIT_OK
-    print(f"Снято подтверждений: {count}")
-    print("Координаты с источником inferred-track у этих кадров удалены; родной "
-          "GPS и ручная привязка события не затронуты.")
-    print("Дальше: photoorg geo candidates — подбор по действующей дате, затем "
-          "подтвердите съёмки заново.")
-    return EXIT_OK
-
-
-def cmd_geo_place_event(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-    try:
-        result = _places_write(config, lambda conn: geo.candidates.place_event(
-            conn, args.dir, args.lat, args.lon, accuracy_m=args.radius,
-            only_without_gps=not args.overwrite, detailed=True))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Новых привязок: {result['new']}, замен: {result['replaced']}, "
-          f"пропусков: {result['skipped']}.")
-    print(f"Проверить возможность отмены: photoorg geo undo-place {result['id']}")
-    print(f"Источник — ручная привязка, заявленная точность {args.radius:.0f} м: это "
-          "радиус места съёмки, а не точка, где стоял фотограф.")
-    return EXIT_OK
-
-
-def cmd_geo_undo_place(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-    try:
-        if args.apply:
-            result = _places_write(
-                config, lambda conn: geo.candidates.undo_placement(conn, args.batch))
-        else:
-            conn = db.connect(config.storage.database, read_only=True)
-            try:
-                conn.execute("BEGIN")
-                result = geo.candidates.placement_plan(conn, args.batch)
-            finally:
-                conn.close()
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    if result["undone_at"]:
-        print(f"Пакет отменён. Прежние координаты восстановлены для {result['placed']} кадров.")
-        return EXIT_OK
-    if result["conflicts"] or result["missing"]:
-        print(f"Пакет сохранился без изменений. Нет в журнале: {result['missing']}, "
-              f"изменились: {len(result['conflicts'])}.", file=sys.stderr)
-        for frame in result["conflicts"]:
-            print(f"  #{frame['id']} {frame['name']}: {frame['reason']}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Можно отменить привязку {result['placed']} кадров. "
-          "Для применения повторите команду с --apply.")
-    return EXIT_OK
-
-
-def cmd_geo_export_write_job(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    kind = geo.writejob.KIND_ALTITUDE if args.altitude else geo.writejob.KIND_WRITE
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        if not args.quiet:
-            print("Считаются контрольные суммы затрагиваемых файлов: манифест "
-                  "обязан фиксировать, какой именно файл будет изменён.")
-        job = geo.writejob.export(config, conn, backup=args.backup, kind=kind,
-                                  progress=_progress_printer(args.quiet))
-    except review.ReviewError as exc:
-        print(f"\nОтказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    finally:
-        conn.close()
-
-    if not args.quiet:
-        print()
-    print(f"Задание: {job.args_path}")
-    print(f"Манифест: {job.manifest_path}")
-    print()
-    for line in geo.writejob.instructions(job, config.exiftool_path):
-        print(line)
-    return EXIT_OK
-
-
-def cmd_geo_verify_write(config: Config, args: argparse.Namespace) -> int:
-    try:
-        job = geo.writejob.load_manifest(args.manifest)
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"Манифест не прочитан: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-
-    if args.before:
-        try:
-            result = geo.writejob.verify_before(job)
-        except (OSError, review.ReviewError) as exc:
-            print(f"Отказ: {exc}", file=sys.stderr)
-            return EXIT_ERROR
-        print(f"Проверено файлов: {result.checked}, совпало {result.matched}")
-        if result.changed_before_write:
-            print(f"Изменились после формирования задания: "
-                  f"{len(result.changed_before_write)} — исключены из задания")
-            for path in result.changed_before_write[:20]:
-                print(f"  {path}")
-        if result.missing:
-            print(f"Недоступны: {len(result.missing)}")
-            for path in result.missing[:20]:
-                print(f"  {path}")
-        if result.invalid_backup:
-            print(f"Нет отдельной проверенной копии: {len(result.invalid_backup)}")
-            for path in result.invalid_backup[:20]:
-                print(f"  {path}")
-        if not result.matched:
-            print("Нет файлов, допущенных к записи. ExifTool запускать не нужно.",
-                  file=sys.stderr)
-            return EXIT_ERROR
-        if result.excluded:
-            print(f"\nЗадание перезаписано без выбывших: {job.args_path}")
-        print("\nТеперь запустите ExifTool:")
-        print(f'  "{config.exiftool_path}" -@ "{job.args_path}"')
-        return EXIT_OK
-
-    try:
-        result = geo.writejob.verify_after(config, job)
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Проверено файлов: {result.checked}, координаты совпали {result.matched}")
-    if result.mismatched:
-        print(f"Расхождения: {len(result.mismatched)}")
-        for item in result.mismatched[:20]:
-            print(f"  {item['path']}\n    ожидалось {item['expected']}, "
-                  f"фактически {item['actual']}")
-    if result.missing:
-        print(f"Не прочитаны: {len(result.missing)}")
-    print("Сверка сравнивает файлы с манифестом; база координат не менялась.")
-    return EXIT_OK if result.ok else EXIT_ERROR
-
-
-# --- places -----------------------------------------------------------------
-
-def _places_write(config: Config, operation):
-    if not config.storage.database.is_file():
-        raise review.ReviewError("База не создана — запустите photoorg init")
-    with (locking.WriterLock(config.storage.lock_file, purpose="places"),
-          closing(db.connect(config.storage.database)) as conn, conn):
-        conn.execute("BEGIN IMMEDIATE")
-        return operation(conn)
-
-
-def cmd_places_list(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        rows = geo.places.list_places(conn, include_merged=args.all)
-    finally:
-        conn.close()
-
-    if not rows:
-        print("Мест нет — задайте ручные (photoorg places add) и запустите "
-              "photoorg geo cluster")
-        return EXIT_OK
-
-    print(f"{'id':>5} {'тип':<8} {'фото':>7} {'радиус':>8}  место")
-    for row in rows:
-        kind = "ручное" if row["kind"] == geo.places.KIND_MANUAL else "кластер"
-        if not row["active"]:
-            kind = f"слито→{row['merged_into']}"
-        print(f"{row['id']:>5} {kind:<8} {row['member_count']:>7} "
-              f"{row['radius_m']:>7.0f}м  {row['name']}")
-    return EXIT_OK
-
-
-def cmd_places_add(config: Config, args: argparse.Namespace) -> int:
-    try:
-        place_id = _places_write(config, lambda conn: geo.places.add_place(
-            conn, args.name, args.lat, args.lon, args.radius,
-            exclude_from_clustering=not args.include_in_clustering))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Добавлено место #{place_id}: {args.name}")
-    print("Ручное место участвует в привязке первым и не изменяется "
-          "кластеризацией.")
-    return EXIT_OK
-
-
-def cmd_places_rename(config: Config, args: argparse.Namespace) -> int:
-    try:
-        _places_write(config, lambda conn: geo.places.rename(conn, args.id, args.name))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Место #{args.id}: {args.name}")
-    print("Ручное название пересчёт кластеров не затирает.")
-    return EXIT_OK
-
-
-def cmd_places_radius(config: Config, args: argparse.Namespace) -> int:
-    try:
-        _places_write(config,
-                      lambda conn: geo.places.set_radius(conn, args.id, args.radius))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Место #{args.id}: радиус {args.radius:.0f} м")
-    return EXIT_OK
-
-
-def cmd_places_merge(config: Config, args: argparse.Namespace) -> int:
-    try:
-        moved = _places_write(
-            config, lambda conn: geo.places.merge(conn, args.source, args.target))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Место #{args.source} слито в #{args.target}: перенесено {moved} фотографий")
-    return EXIT_OK
-
-
-def cmd_places_split(config: Config, args: argparse.Namespace) -> int:
-    try:
-        created = _places_write(config, lambda conn: geo.places.split(
-            conn, args.id, eps_m=args.eps, min_samples=args.min_samples))
-    except locking.LockBusy as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_BUSY
-    except review.ReviewError as exc:
-        print(f"Отказ: {exc}", file=sys.stderr)
-        return EXIT_ERROR
-    print(f"Место #{args.id} разделено, создано: "
-          + ", ".join(f"#{item}" for item in created))
-    return EXIT_OK
-
-
-# --- архивы рабочего пространства -------------------------------------------
-
-def cmd_archives(config: Config, args: argparse.Namespace) -> int:
-    """Что вообще есть в рабочем пространстве и в каком оно состоянии."""
-    space = workspace.of_config(config)
-    print(f"Справочник людей: {space.directory}"
-          + ("" if space.directory.is_file() else "  (ещё не создан)"))
-    print(f"Файл пространства: {space.path or 'нет — один архив из config.toml'}")
-    print()
-    print(f"{'id':<14} {'файлов':>9}  {'база':>9}  архив")
-    for entry in space.archives:
-        try:
-            archive_config = entry.load(space.root)
-        except ConfigError as exc:
-            print(f"{entry.id:<14} {'—':>9}  {'—':>9}  ОТКАЗ: {exc}")
-            continue
-        database = archive_config.storage.database
-        if not database.is_file():
-            print(f"{entry.id:<14} {'—':>9}  {'нет':>9}  "
-                  f"{archive_config.archive.path}")
-            continue
-        conn = db.connect(database, read_only=True)
-        try:
-            files = conn.execute(
-                "SELECT COUNT(*) AS n FROM media_files").fetchone()["n"]
-        finally:
-            conn.close()
-        size = database.stat().st_size / 1e6
-        print(f"{entry.id:<14} {files:>9}  {size:>8.0f}М  {archive_config.archive.path}")
-    return EXIT_OK
-
-
-# --- serve ------------------------------------------------------------------
-
-def cmd_serve(config: Config, args: argparse.Namespace) -> int:
-    if not config.storage.database.is_file():
-        print("База не создана — запустите photoorg init", file=sys.stderr)
-        return EXIT_ERROR
-
-    # Схема проверяется до старта, а не при первом запросе. `serve` миграций не
-    # применяет намеренно — это делает `init` под `catalog.lock`, — но и молча
-    # подниматься на устаревшей схеме нельзя: новый код на старой базе отвечает
-    # пятисоткой на странице, а не понятным отказом (FINDINGS, 2026-08-12).
-    conn = db.connect(config.storage.database, read_only=True)
-    try:
-        pending = db.pending(conn)
-    finally:
-        conn.close()
-    if pending:
-        print("Отказ: база отстала по схеме. Не применены миграции: "
-              + ", ".join(f"{m.version:03d}-{m.name}" for m in pending)
-              + ".\nПрименить: photoorg init (остановив службу).", file=sys.stderr)
-        return EXIT_ERROR
-
-    socket_path = args.socket or config.web.socket
-    if socket_path:
-        if args.host or args.port is not None:
-            print("--socket несовместим с --host/--port: это два "
-                  "взаимоисключающих способа слушать.", file=sys.stderr)
-            return EXIT_ERROR
-        # Требование стоит в конфигурации в ветке `[web].socket`, и флаг,
-        # перекрывающий отсутствующий ключ, его обходил. С пустым списком
-        # проверка `Host` отвергает и собственный адрес сервера: 403 на каждой
-        # странице через прокси. Правило то же, что в `config.load`, и отказ
-        # тот же — служба, которая никому не отвечает, хуже неподнявшейся.
-        if not config.web.allowed_hosts:
-            raise ConfigError(
-                "--socket, как и [web].socket, требует [web].allowed_hosts — "
-                "списка имён, допустимых в заголовке Host. При TCP список "
-                "брался из адреса привязки, у сокета адреса нет, и узнать его "
-                "неоткуда.")
-        space = workspace.of_config(config)
-        # Сокет отдаёт наружу только Apache, и с 2026-10-21 он отдаёт его по TLS
-        # (photos.example.org, deploy/apache-vhost.conf). Схема `http://` печатала бы
-        # адрес открытого порта, на котором имя только уводит на https.
-        public = f"https://{config.web.allowed_hosts[0]}{config.web.root_path}/"
-        server = web.create(space, socket_path=socket_path,
-                            root_path=config.web.root_path,
-                            allowed_hosts=config.web.allowed_hosts,
-                            token=config.web.token,
-                            password_hash=config.web.password_hash,
-                            public_url=public)
-        print(f"Интерфейс: {web.address_of(server)}")
-        print(f"Слушает сокет {socket_path}. Наружу отдаёт обратный прокси; "
-              "прямого TCP-порта у интерфейса нет намеренно.")
-    else:
-        # Умолчания берутся из `[web]`, флаги их перекрывают. Значение `None`
-        # означает «флаг не задан»: `--port 0` — осмысленная величина, и отличить
-        # её от отсутствия флага по самому числу нельзя.
-        host = config.web.host if args.host is None else args.host
-        port = config.web.port if args.port is None else args.port
-        allow_non_loopback = args.allow_non_loopback or config.web.allow_non_loopback
-
-        if not web.is_loopback(host) and not allow_non_loopback:
-            print(f"Отказ: {host} — не loopback. Интерфейс отдаёт личные "
-                  "фотографии, координаты и в дальнейшем биометрию; выставлять его в "
-                  "сеть можно только осознанно — флагом --allow-non-loopback или "
-                  "[web].allow_non_loopback в конфигурации.",
-                  file=sys.stderr)
-            return EXIT_ERROR
-
-        space = workspace.of_config(config)
-        server = web.create(space, host=host, port=port, token=config.web.token,
-                            password_hash=config.web.password_hash)
-        # Постоянный токен в stdout — это постоянный ключ в файле журнала:
-        # автозапуск перенаправляет вывод в `serve-task.log`, а журналы тайлят,
-        # пересылают и реплицируют. Одноразовый жил там до перезапуска,
-        # постоянный лежал бы вечно. Пароль не печатается по той же причине,
-        # усиленной вдвое: его знает человек.
-        print("Интерфейс: "
-              f"{web.url_of(server) if server.app.session.ephemeral else web.address_of(server)}")
-
-    if len(space.archives) > 1:
-        print("Архивы: " + ", ".join(f"{entry.id} ({entry.title})"
-                                     for entry in space.archives))
-    if config.web.password_hash:
-        print("Вход по паролю — в конфигурации только его scrypt-запись, сам "
-              "пароль не хранится нигде. Форма отправляет его телом запроса, "
-              "поэтому он не попадает ни в историю браузера, ни в журнал "
-              "обращений обратного прокси. Дальше неделю работает cookie, "
-              "продлеваясь на каждом заходе. Ctrl+C — остановить.")
-    elif config.web.token:
-        print("Токен постоянный — он в [web].token конфигурации, и в вывод не "
-              "печатается. Откройте адрес и введите его в форму входа: она "
-              "отправляет токен телом запроса, поэтому он не попадает ни в "
-              "историю браузера, ни в журнал обращений обратного прокси. "
-              "Дальше работает cookie. Ctrl+C — остановить.")
-    else:
-        print("Токен действует до завершения команды. Ctrl+C — остановить.")
-    if not socket_path and not web.is_loopback(host):
-        print(f"ВНИМАНИЕ: сервер слушает {host} — не loopback-адрес. Архив "
-              "доступен всей сети по открытому http.", file=sys.stderr)
-
-    try:
-        web.run(server)
-    except KeyboardInterrupt:
-        print("\nОстановлено")
-    return EXIT_OK
-
-
-# --- web --------------------------------------------------------------------
-
-def cmd_web_password(config: Config, args: argparse.Namespace) -> int:
-    """Создаёт scrypt-запись пароля интерфейса для `[web].password_hash`.
-
-    Пароль спрашивается, а не берётся ключом командной строки: аргумент осел бы
-    в истории оболочки и был бы виден в списке процессов всем на машине.
-
-    Готовая строка печатается, а не вписывается в `config.toml` сама. Писателя
-    TOML у проекта нет, и заводить его ради одной строки значило бы, что
-    комментарии и порядок ключей в конфигурации переживают команду по
-    случайности, а не по устройству. Правка руками стоит одной вставки и делает
-    очевидным, какой файл изменился.
-    """
-    try:
-        first = getpass.getpass("Пароль интерфейса: ")
-        second = getpass.getpass("Ещё раз: ")
-    except (EOFError, KeyboardInterrupt):
-        print("\nОтменено", file=sys.stderr)
-        return EXIT_ERROR
-
-    if first != second:
-        print("Пароли не совпали — запись не создана.", file=sys.stderr)
-        return EXIT_ERROR
-    if len(passwords.normalize(first)) < passwords.MIN_LENGTH:
-        print(f"Пароль короче {passwords.MIN_LENGTH} символов. Это не "
-              "формальность: интерфейс отвечает всей локальной сети через "
-              "обратный прокси.", file=sys.stderr)
-        return EXIT_ERROR
-
-    print()
-    print("Впишите строку в config.toml, секция [web]:")
-    print()
-    print(f'password_hash = "{passwords.hash_password(first)}"')
-    print()
-    if config.web.token:
-        print("И уберите оттуда token: два входа в один архив закрывают его по "
-              "слабейшему, конфигурация с обоими не принимается.")
-    print("Затем перезапустите интерфейс. Прежние сессии переживут перезапуск "
-          "только если пароль не менялся: cookie — производное от этой записи.")
     return EXIT_OK
 
 
@@ -2886,6 +1556,7 @@ def cmd_export_timeline(config: Config, args: argparse.Namespace) -> int:
 
     conn = db.connect(config.storage.database, read_only=True)
     try:
+        conn.execute("BEGIN")
         if sharing:
             precision = min(precision, exports.DEFAULT_GPS_PRECISION)
             target = exports.timeline_share(config, conn, target, gps_precision=precision,
@@ -2919,6 +1590,7 @@ def cmd_export_labels(config: Config, args: argparse.Namespace) -> int:
 
     conn = db.connect(config.storage.database, read_only=True)
     try:
+        conn.execute("BEGIN")
         target = exports.labels(config, conn, target, gps_precision=precision)
         totals = exports.counts(conn)
     finally:
@@ -2974,6 +1646,8 @@ def _print_gps_notice(precision: int) -> None:
 PURGE_FAILURES_SHOWN = 20
 
 def cmd_purge_derived(config: Config, args: argparse.Namespace) -> int:
+    from .media import packstore
+
     if not config.storage.database.is_file():
         print("База не создана — запустите photoorg init", file=sys.stderr)
         return EXIT_ERROR
@@ -2991,8 +1665,9 @@ def cmd_purge_derived(config: Config, args: argparse.Namespace) -> int:
         return EXIT_BUSY
 
     conn = db.connect(config.storage.database)
+    attached = None
+    previous_store = media.cache.store(media.cache.face_crops_root(config.storage.cache))
     try:
-        conn.execute("BEGIN IMMEDIATE")
         try:
             space = workspace.of_config(config)
             configs = privacy.archive_configs(space)
@@ -3008,6 +1683,9 @@ def cmd_purge_derived(config: Config, args: argparse.Namespace) -> int:
                 # У удалённой фотографии биометрия удаляется всегда: раздел 2.5
                 # плана требует, чтобы удаление оригинала удаляло и производные,
                 # а эмбеддинг — не кэш, а биометрические данные.
+                if (previous_store is None or not args.dry_run) and packstore.index_path(config).is_file():
+                    attached = packstore.attach(config, writable=not args.dry_run)
+                conn.execute("BEGIN IMMEDIATE")
                 result = purge.deleted(config, conn, dry_run=args.dry_run,
                                        protected_roots=protected_roots)
             if args.dry_run:
@@ -3015,13 +1693,35 @@ def cmd_purge_derived(config: Config, args: argparse.Namespace) -> int:
             else:
                 conn.commit()
                 purge.finalize(config, conn, result)
+                if not args.all:
+                    swept = media.cache.sweep_deletions(
+                        conn, config.storage.cache, previews_root=config.storage.previews,
+                        kind=media.cache.KIND_FACE_CROPS)
+                    if swept["failed"]:
+                        result.failed.append(("face-crops", "очередь вырезок очищена не полностью"))
+                if attached is not None:
+                    packed = attached.compact(packstore.KIND_FACE_CROPS, all_waste=True)
+                    result.failed.extend(("face-crops", problem) for problem in packed["failed"])
+                    if attached.has_dead_space(packstore.KIND_FACE_CROPS):
+                        result.failed.append(("face-crops", "остались байты удалённых вырезок"))
+                if args.deleted or args.embeddings:
+                    conn.execute("VACUUM")
+                busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                if busy:
+                    result.failed.append((str(config.storage.database),
+                                          "WAL занят читателями, очистку нужно повторить"))
         except Exception:
             conn.rollback()
             raise
-    except purge.PurgeError as exc:
+    except (purge.PurgeError, packstore.PackError, sqlite3.Error, OSError) as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
     finally:
+        if attached is not None:
+            media.cache.forget_store(attached)
+            attached.close()
+            if previous_store is not None:
+                media.cache.set_store(previous_store)
         conn.close()
         lock.release()
 
@@ -3284,9 +1984,10 @@ def _print_unresolved(batch_id: str, items: list) -> None:
 def _story_scope(args: argparse.Namespace) -> tuple[str, str] | None:
     given = [(kind, value) for kind, value in
              ((stories.SCOPE_EVENT, args.event), (stories.SCOPE_DAY, args.day),
-              (stories.SCOPE_PLACE, args.place)) if value]
+              (stories.SCOPE_PLACE, args.place),
+              (stories.SCOPE_CURATED, getattr(args, "curated", None))) if value]
     if len(given) != 1:
-        print("Отказ: укажите ровно одну область — --event, --day или --place",
+        print("Отказ: укажите одну область: --event, --day, --place или --curated",
               file=sys.stderr)
         return None
     kind, value = given[0]
@@ -3355,11 +2056,15 @@ def cmd_story_export(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
     conn = db.connect(config.storage.database, read_only=True)
     try:
+        conn.execute("BEGIN")
         found = stories.manifest(conn, args.id)
         if found is None:
             print(f"Отказ: подборки #{args.id} нет", file=sys.stderr)
             return EXIT_ERROR
         rows = stories.items(conn, args.id)
+        policy = exports.release_policy(conn)
+        if args.for_sharing:
+            found, rows = storyexport.sharing_view(conn, found, rows)
     finally:
         conn.close()
 
@@ -3380,11 +2085,12 @@ def cmd_story_export(config: Config, args: argparse.Namespace) -> int:
             if args.dry_run:
                 print("Проверка завершена; файл не создавался.")
                 return EXIT_OK
-            target = storyexport.publish_previews(config, found, plan, max_bytes=int(budget))
+            target = storyexport.publish_previews(config, found, plan, max_bytes=int(budget),
+                                                  policy=policy)
         elif args.pdf:
-            target = storyexport.contact_sheet(config, found, rows)
+            target = storyexport.contact_sheet(config, found, rows, policy=policy)
         else:
-            target = storyexport.html(config, found, rows)
+            target = storyexport.html(config, found, rows, policy=policy)
     except review.ReviewError as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -3478,14 +2184,15 @@ def cmd_privacy_exports(config: Config, args: argparse.Namespace) -> int:
     отсутствующий, повреждённый или неполный журнал — это состояние «неизвестно»
     с ненулевым кодом, а не «чисто».
     """
-    from .geo import zones as zones_mod  # noqa: PLC0415 — geo тянет геометрию
 
     if not config.storage.database.is_file():
         print("База не создана — запустите photoorg init", file=sys.stderr)
         return EXIT_ERROR
     conn = db.connect(config.storage.database, read_only=True)
     try:
-        current = zones_mod.policy_version(zones_mod.load(conn))
+        conn.execute("BEGIN")
+        policy = exports.release_policy(conn)
+        current = policy["zones_version"]
     finally:
         conn.close()
 
@@ -3538,7 +2245,9 @@ def cmd_privacy_exports(config: Config, args: argparse.Namespace) -> int:
             continue
         if not Path(path).is_file():
             gone.append(record)
-        elif record.get("zones_version") != current:
+        elif (record.get("zones_version") != current
+              or ("people_revision" in record
+                  and record["people_revision"] != policy["people_revision"])):
             stale.append(record)
         else:
             digest = None
@@ -3572,7 +2281,7 @@ def cmd_privacy_exports(config: Config, args: argparse.Namespace) -> int:
         print("\nФайл есть, а в журнале о нём ничего — по каким правилам "
               "приватности он выпущен, неизвестно:")
         for path in unknown:
-            print(f"  {exports.DEFAULT_OUTPUTS.get(path.name, '?'):<10} {path}")
+            print(f"  {exports.release_kind(path):<10} {path}")
         print("  Пересоберите их (photoorg export …) либо уничтожьте: "
               "«не знаем» здесь равносильно «может содержать точные координаты».")
     if unverified:
@@ -3664,8 +2373,7 @@ def cmd_privacy_wipe(config: Config, args: argparse.Namespace) -> int:
     # соседняя команда, бессмысленно.
     locks = []
     try:
-        people_lock = locking.WriterLock(space.directory.with_name("person-forget.lock"),
-                                         purpose="privacy wipe")
+        people_lock = directory.write_lock(space.directory, purpose="privacy wipe")
         people_lock.acquire()
         locks.append(people_lock)
         for item in configs:
@@ -3809,6 +2517,15 @@ def cmd_jobs_status(config: Config, args: argparse.Namespace) -> int:
 
 # --- backup -----------------------------------------------------------------
 
+def _backup_decode_options(config: Config, target: Path, identity: str | None) -> dict:
+    if identity is None:
+        return {}
+    if not backup_mod.is_encrypted(target):
+        raise ageio.AgeError("--decrypt применяется к копиям .age.")
+    return {"decrypt_with": (ageio.executable(config.age_path), Path(identity)),
+            "workdir": config.storage.database.parent}
+
+
 def cmd_backup_create(config: Config, args: argparse.Namespace) -> int:
     if not config.storage.database.is_file():
         print("База не создана — запустите photoorg init", file=sys.stderr)
@@ -3817,10 +2534,15 @@ def cmd_backup_create(config: Config, args: argparse.Namespace) -> int:
         # Проверка выполняется внутри `create` до публикации копии: иначе
         # ретенция успевала удалить прежнюю проверенную копию раньше, чем
         # выяснится, годится ли новая.
+        options = {}
+        if getattr(args, "encrypt", False):
+            options["encrypt"] = ageio.Encrypt(ageio.executable(config.age_path),
+                                              config.backup.encrypt_recipient)
         info = backup_mod.create(config.storage.database, config.backup.path,
                                  keep=config.backup.keep,
-                                 directory_database=workspace.of_config(config).directory)
-    except (backup_mod.BackupError, sqlite3.Error, OSError) as exc:
+                                 directory_database=workspace.of_config(config).directory,
+                                 **options)
+    except (ageio.AgeError, backup_mod.BackupError, sqlite3.Error, OSError) as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
     print(f"Создана копия: {info.path} ({info.size / 1024 / 1024:.1f} МБ)")
@@ -3828,12 +2550,27 @@ def cmd_backup_create(config: Config, args: argparse.Namespace) -> int:
 
     result = info.verified
     print("integrity_check и foreign_key_check пройдены до публикации копии")
+    if backup_mod.is_encrypted(info.path):
+        print("Файлы зашифрованы age. Для учений укажите --decrypt <файл ключа>.")
     if result.mismatched:
         print("Счётчики разошлись с источником (источник менялся во время копии):")
         for table, (src, dst) in result.mismatched.items():
             print(f"  {table}: источник {src}, копия {dst}")
     else:
         print("Счётчики таблиц совпадают с источником")
+    return EXIT_OK
+
+
+def cmd_backup_gc(config: Config, args: argparse.Namespace) -> int:
+    try:
+        found = backup_mod.gc(config.backup.path, config.storage.database, apply=args.apply)
+    except (backup_mod.BackupError, OSError) as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    title = "Удалено незавершённых копий" if args.apply else "Незавершённых копий к удалению"
+    print(f"{title}: {len(found)}")
+    for path in found:
+        print(path)
     return EXIT_OK
 
 
@@ -3849,7 +2586,13 @@ def cmd_backup_drill(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     source = config.storage.database if config.storage.database.is_file() else None
-    result = backup_mod.drill(target, source, workdir=config.storage.root / "drill")
+    try:
+        options = _backup_decode_options(config, target, getattr(args, "decrypt", None))
+        options.setdefault("workdir", config.storage.root / "drill")
+        result = backup_mod.drill(target, source, **options)
+    except (ageio.AgeError, OSError) as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_ERROR
 
     print(f"Копия: {target}")
     print(f"Развёртывание и проверка: {result['seconds']} с")
@@ -4163,6 +2906,46 @@ def cmd_map_pack(config: Config, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+@contextmanager
+def _recovery_input(config: Config, target: Path, identity: str | None):
+    if target.suffix.lower() != ageio.SUFFIX:
+        if identity is not None:
+            raise ageio.AgeError("--decrypt применяется к пакетам .age.")
+        yield target
+        return
+    if identity is None:
+        raise ageio.AgeError("Для чтения пакета .age укажите --decrypt <файл ключа>.")
+    tool = ageio.executable(config.age_path)
+    with ageio.private_stage(config.storage.database.parent) as local:
+        source = local / "recovery-bundle.jsonl"
+        ageio.decrypt(tool, target, source, Path(identity))
+        yield source
+
+
+def _encrypted_recovery_export(config: Config, recovery, conn, target: Path, *, prototypes: bool):
+    encryption = ageio.Encrypt(ageio.executable(config.age_path), config.backup.encrypt_recipient)
+    with ageio.private_stage(config.storage.database.parent) as local:
+        source, sealed = local / recovery.BUNDLE_NAME, local / target.name
+        counters = recovery.export(conn, source, archive_id=config.archive_id,
+                                   prototypes=prototypes)
+        policy = exports.release_policy(conn)
+        conn.rollback()
+        encryption.seal(source, sealed)
+        expected = backup_mod.digest_of(sealed)
+
+        def verify(arrived):
+            if backup_mod.digest_of(Path(arrived)) != expected:
+                raise ageio.AgeError("Зашифрованный пакет изменился при переносе.")
+
+        exports.record_release(config, target, kind="recovery-encrypted", **policy)
+        with (fileops.publishing(target, binary=True, durable=True, before_replace=verify,
+                                 publish=lambda temporary: fileops.rename_noreplace(temporary, target)) as output,
+              sealed.open("rb") as handle):
+            shutil.copyfileobj(handle, output)
+        exports.record_release(config, target, kind="recovery-encrypted", sha256=expected, **policy)
+        return counters
+
+
 def _recovery_apply(config: Config, args: argparse.Namespace, recovery,
                     default: Path) -> int:
     """Перенос выбранных классов решений из пакета. По умолчанию — вхолостую.
@@ -4179,23 +2962,20 @@ def _recovery_apply(config: Config, args: argparse.Namespace, recovery,
               file=sys.stderr)
         return EXIT_CONFIG
 
-    lock = locking.WriterLock(config.storage.lock_file, purpose="recovery:apply")
     try:
-        lock.acquire()
+        with (_recovery_input(config, target, getattr(args, "decrypt", None)) as bundle,
+              directory.write_lock(space.directory, purpose="recovery:apply"),
+              locking.WriterLock(config.storage.lock_file, purpose="recovery:apply"),
+              closing(db.connect(config.storage.database)) as conn,
+              closing(directory.connect(space.directory)) as handle):
+            found = recovery.apply(conn, handle, bundle, classes=classes,
+                                   dry_run=not args.write)
     except locking.LockBusy as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_BUSY
-
-    try:
-        with (closing(db.connect(config.storage.database)) as conn,
-              closing(directory.connect(space.directory)) as handle):
-            found = recovery.apply(conn, handle, target, classes=classes,
-                                   dry_run=not args.write)
-    except (OSError, sqlite3.Error, recovery.BundleError) as exc:
+    except (ageio.AgeError, OSError, sqlite3.Error, recovery.BundleError) as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    finally:
-        lock.release()
 
     print(f"Пакет: {target}")
     print(f"Отпечаток пакета: {found.bundle_sha256[:16]}…")
@@ -4226,19 +3006,25 @@ def cmd_recovery(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     default = Path(config.storage.exports) / recovery.BUNDLE_NAME
+    encrypt = getattr(args, "encrypt", False)
+    decrypt = getattr(args, "decrypt", None)
+    if (encrypt and args.recovery_action != "export") or (decrypt and args.recovery_action == "export"):
+        print("Отказ: --encrypt применяется к export, --decrypt к plan и apply.", file=sys.stderr)
+        return EXIT_CONFIG
+    if encrypt or decrypt:
+        default = default.with_suffix(default.suffix + ageio.SUFFIX)
 
     if args.recovery_action == "plan":
         # План только читает: проверять цель записи здесь нечего, а требовать от
         # чужого пакета наш маркер значило бы отказаться его прочитать.
         target = Path(args.file) if args.file else default
-        conn = db.connect(config.storage.database, read_only=True)
         try:
-            found = recovery.plan(conn, target)
-        except (OSError, ValueError, recovery.BundleError) as exc:
+            with (_recovery_input(config, target, decrypt) as bundle,
+                  closing(db.connect(config.storage.database, read_only=True)) as conn):
+                found = recovery.plan(conn, bundle)
+        except (ageio.AgeError, OSError, ValueError, recovery.BundleError) as exc:
             print(f"Отказ: {exc}", file=sys.stderr)
             return EXIT_ERROR
-        finally:
-            conn.close()
 
         print(f"Пакет: {target}")
         print(f"Выпущен: {found.header.get('created_at')} "
@@ -4279,17 +3065,27 @@ def cmd_recovery(config: Config, args: argparse.Namespace) -> int:
 
     try:
         target = _output_target(config, "--file", args.file, default,
-                                marker=recovery.BUNDLE_MARKER)
+                                marker=ageio.HEADER.decode("ascii") if encrypt else recovery.BUNDLE_MARKER)
+        if encrypt != (target.suffix.lower() == ageio.SUFFIX):
+            raise ConfigError("Расширение .age используется только вместе с --encrypt.")
+        if encrypt and os.path.lexists(target):
+            raise ConfigError("Укажите новое имя зашифрованного пакета.")
     except ConfigError as exc:
         print(f"Отказ: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 
-    conn = db.connect(config.storage.database, read_only=True)
     try:
-        counters = recovery.export(conn, target, archive_id=config.archive_id,
-                                   prototypes=args.with_prototypes)
-    finally:
-        conn.close()
+        with closing(db.connect(config.storage.database, read_only=True)) as conn:
+            conn.execute("BEGIN")
+            if encrypt:
+                counters = _encrypted_recovery_export(config, recovery, conn, target,
+                                                      prototypes=args.with_prototypes)
+            else:
+                counters = recovery.export(conn, target, archive_id=config.archive_id,
+                                           prototypes=args.with_prototypes, config=config)
+    except (ageio.AgeError, fileops.FileOpError, OSError, recovery.BundleError, sqlite3.Error) as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_ERROR
 
     print(f"Пакет: {target}")
     for kind, count in sorted(counters.written.items()):
@@ -4803,7 +3599,12 @@ def cmd_backup_verify(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     source = config.storage.database if config.storage.database.is_file() else None
-    result = backup_mod.verify(target, source)
+    try:
+        options = _backup_decode_options(config, target, getattr(args, "decrypt", None))
+        result = backup_mod.verify(target, source, **options)
+    except (ageio.AgeError, OSError) as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     print(f"Копия: {target}")
     print(f"integrity_check: {'ок' if result.ok else 'ОТКАЗ'}")
     for note in result.notes:
@@ -5251,742 +4052,22 @@ def cmd_dates_from_mtime(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     print(f"Коррекций поставлено: {applied}")
-    print("Это база, а не файлы. Отменить — photoorg (страница файла) или "
-          "revoke коррекции; записать в оригиналы — photoorg exif write --dates.")
+    print("Это база, а не файлы. Отменить — со страницы файла или "
+          "photoorg dates revoke <id>; записать в оригиналы — photoorg exif write --dates.")
     return EXIT_OK
 
 
-# --- разбор аргументов ------------------------------------------------------
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="photoorg",
-        description="Локальная индексация и организация личного фотоархива",
-    )
-    parser.add_argument("--version", action="version", version=f"photoorg {__version__}")
-    parser.add_argument("--config", default=None, help="путь к config.toml")
-    parser.add_argument("--archive", default=None, metavar="ID",
-                        help="архив рабочего пространства (см. photoorg archives); "
-                             "по умолчанию — первый из photoorg.toml")
-    parser.add_argument("--debug", action="store_true",
-                        help="уровень DEBUG: в журнал попадают полные пути")
-    parser.add_argument("--quiet", action="store_true", help="только предупреждения")
-
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    sub.add_parser("init", help="создать каталоги, БД и применить миграции")
-    sub.add_parser("archives", help="архивы рабочего пространства и их состояние")
-
-    next_parser = sub.add_parser(
-        "next", help="с чего начать: очередь по отдаче за минуту просмотра")
-    next_parser.add_argument("--minutes", type=int, default=worklist.DEFAULT_MINUTES,
-                             choices=worklist.MINUTES,
-                             help="бюджет сеанса ручной работы")
-    next_parser.add_argument("--focus", default=worklist.FOCUS_ALL,
-                             choices=sorted(worklist.FOCUS_KINDS),
-                             help="ограничить вид работы")
-
-    doctor_parser = sub.add_parser("doctor", help="диагностика окружения")
-    doctor_output = doctor_parser.add_mutually_exclusive_group()
-    doctor_output.add_argument("--json", action="store_true")
-    doctor_output.add_argument("--json-output", type=Path, metavar="ФАЙЛ",
-                               help="атомарно сохранить отчёт в JSON")
-    doctor_parser.add_argument("--require-snapshot", action="store_true",
-                               help="вернуть ошибку, если снимок не сохранён")
-
-    scan_parser = sub.add_parser("scan", help="обход архива и индексация метаданных")
-    scan_parser.add_argument("--metadata-only", action="store_true",
-                             help="режим по умолчанию: без чтения пикселей")
-    scan_parser.add_argument("--rehash", action="store_true",
-                             help="пересчитать ключи содержимого даже у неизменившихся")
-    scan_parser.add_argument("--restart", action="store_true",
-                             help="начать новый run, пометив прежний прерванным")
-
-    dups_parser = sub.add_parser("dups", help="точные и близкие дубликаты")
-    dups_sub = dups_parser.add_subparsers(dest="dups_command", required=True)
-    dups_scan = dups_sub.add_parser("scan", help="найти группы копий")
-    dups_scan.add_argument("--near", action="store_true",
-                           help="искать и близкие копии: требует полного прохода "
-                                "по архиву ради перцептивного хеша")
-    dups_scan.add_argument("--near-distance", type=int,
-                           default=dedup.DEFAULT_NEAR_DISTANCE,
-                           help="порог различия в битах (по умолчанию "
-                                f"{dedup.DEFAULT_NEAR_DISTANCE})")
-    dups_scan.add_argument("--restart", action="store_true",
-                           help="пересчитать перцептивные хеши заново")
-    dups_list = dups_sub.add_parser("list", help="показать группы")
-    dups_kind = dups_list.add_mutually_exclusive_group()
-    dups_kind.add_argument("--exact", action="store_true")
-    dups_kind.add_argument("--near", action="store_true")
-    dups_list.add_argument("--all", action="store_true",
-                           help="показать все классы, а не только настоящие копии")
-    dups_list.add_argument("--limit", type=int, default=20)
-
-    thumbs_parser = sub.add_parser("thumbnails", help="миниатюры и превью")
-    thumbs_sub = thumbs_parser.add_subparsers(dest="thumbnails_command", required=True)
-    thumbs_build = thumbs_sub.add_parser(
-        "build", help="построить недостающие производные изображения")
-    thumbs_build.add_argument("--restart", action="store_true",
-                              help="перестроить кэш целиком, а не только "
-                                   "недостающее")
-    thumbs_repair = thumbs_sub.add_parser(
-        "repair", help="план и точечный ремонт потерянных или битых производных")
-    thumbs_repair.add_argument("media_id", type=int, nargs="+",
-                               help="идентификаторы выбранных кадров")
-    thumbs_repair.add_argument("--apply", action="store_true",
-                               help="выполнить ремонт; без ключа только план")
-
-    quality_parser = sub.add_parser("quality", help="резкость и серии кадров")
-    quality_sub = quality_parser.add_subparsers(dest="quality_command", required=True)
-    quality_analyze = quality_sub.add_parser(
-        "analyze", help="признаки резкости и сводный порядок")
-    quality_analyze.add_argument("--restart", action="store_true",
-                                 help="пересчитать признаки заново")
-    quality_faces = quality_sub.add_parser(
-        "faces", help="резкость областей лиц и уточнение оценки (после faces detect)")
-    quality_faces.add_argument("--restart", action="store_true",
-                               help="пересчитать уточнение заново")
-    quality_series = quality_sub.add_parser("series", help="серии кадров одной съёмки")
-    quality_series.add_argument("--window", type=int,
-                                default=quality.SERIES_WINDOW_SECONDS,
-                                help="интервал между соседними кадрами серии, с")
-
-    faces_parser = sub.add_parser("faces", help="конвейер распознавания лиц")
-    faces_sub = faces_parser.add_subparsers(dest="faces_command", required=True)
-    faces_check = faces_sub.add_parser(
-        "selftest", help="проверка запуска и замер скорости на реальных кадрах")
-    faces_check.add_argument("--frames", type=int, default=500)
-    faces_check.add_argument("--seed", type=int, default=20260803)
-    faces_detect = faces_sub.add_parser(
-        "detect", help="найти лица и посчитать эмбеддинги по всему архиву")
-    faces_detect.add_argument("--restart", action="store_true",
-                              help="переанализировать всё, а не только новое")
-    faces_detect.add_argument("--limit", type=int, default=None,
-                              help="ограничить число кадров (для пробного прогона)")
-    faces_detect.add_argument("--sample", type=int, default=None,
-                              help="пилотный прогон на N кадрах вразброс по "
-                                   "десятилетиям, а не на первых N по порядку")
-    faces_detect.add_argument("--seed", type=int, default=faces.runner.SAMPLE_SEED,
-                              help="seed выборки: тот же, что у faces selftest")
-    faces_crops = faces_sub.add_parser(
-        "crops", help="достроить пропавшие вырезки лиц, ничего не пересчитывая")
-    faces_crops.add_argument("--limit", type=int, default=None,
-                             help="ограничить число читаемых кадров")
-    faces_attrs = faces_sub.add_parser(
-        "attrs", help="оценить возраст и пол по найденным лицам (после faces detect)")
-    faces_attrs.add_argument("--restart", action="store_true",
-                             help="пересчитать оценки заново")
-    faces_attrs.add_argument("--limit", type=int, default=None,
-                             help="ограничить число кадров (для пробного прогона)")
-    faces_suggest = faces_sub.add_parser(
-        "suggest", help="пересчитать прототипы людей и предложения")
-    faces_suggest.add_argument("--restart", action="store_true",
-                               help="принимается для единообразия: пересчёт "
-                                    "всегда полный")
-    faces_cluster = faces_sub.add_parser(
-        "cluster", help="сгруппировать похожие лица (готовые группы для разметки)")
-    faces_cluster.add_argument("--eps", type=float, default=None,
-                               help="порог сходства: берётся из отчёта развёртки, "
-                                    "а не из статьи")
-    faces_cluster.add_argument("--min-samples", type=int,
-                               default=faces.cluster.MIN_SAMPLES,
-                               help="размер окрестности ядра вместе с самим лицом")
-    faces_cluster.add_argument("--sweep", action="store_true",
-                               help="измерить несколько порогов и написать отчёт")
-    faces_cluster.add_argument("--eps-list", default=None,
-                               help="значения развёртки через запятую")
-    faces_cluster.add_argument("--sample", type=int, default=None,
-                               help="считать развёртку на выборке лиц "
-                                    "(равномерной по face_id)")
-    faces_cluster.add_argument("--rebuild-cache", action="store_true",
-                               help="пересобрать матрицу эмбеддингов на диске")
-    faces_sub.add_parser("validate", help="метрики распознавания по отложенной выборке")
-    faces_validation = faces_sub.add_parser(
-        "validation", help="замороженная проверочная выборка (раздел 12.4)")
-    faces_validation_sub = faces_validation.add_subparsers(
-        dest="validation_command", required=True)
-    faces_validation_sub.add_parser(
-        "freeze", help="зафиксировать разделение по событиям до начала разметки")
-    faces_validation_sub.add_parser("status", help="состав и отпечаток манифеста")
-
-    faces_sub.add_parser(
-        "lab", help="развёртка по порогу распознавания на проверочной выборке")
-
-    person_parser = sub.add_parser("person", help="справочник людей")
-    person_sub = person_parser.add_subparsers(dest="person_command", required=True)
-    person_add = person_sub.add_parser("add", help="завести человека")
-    person_add.add_argument("name")
-    person_add.add_argument("--alias", default=None,
-                            help="псевдоним для отчётов (по умолчанию следующий P##)")
-    person_add.add_argument("--birth-year", type=int, default=None,
-                            help="год рождения: нужен только для длины возрастного "
-                                 "интервала прототипов")
-    person_sub.add_parser("list", help="показать справочник")
-    person_forget = person_sub.add_parser(
-        "forget", help="полностью удалить человека вместе с его биометрией")
-    person_forget.add_argument("id", type=int)
-    person_forget.add_argument("--purge", action="store_true",
-                               help="обязателен: удаляет эмбеддинги и вырезки лиц")
-    person_confirm = person_sub.add_parser(
-        "confirm-forget",
-        help="закрыть цель удаления, до которой приложение не дотягивается")
-    person_confirm.add_argument("id", type=int)
-    person_confirm.add_argument("target",
-                                help="имя цели из отчёта person forget, например "
-                                     "replica:1")
-    person_prototype = person_sub.add_parser(
-        "prototype",
-        help="разрешить брать подтверждения человека в эталоны распознавания")
-    person_prototype.add_argument("id", type=int, nargs="?", default=None)
-    person_prototype.add_argument("--all", action="store_true",
-                                  help="всем действующим людям справочника")
-    person_prototype.add_argument("--off", action="store_true",
-                                  help="снять разрешение")
-    person_circle = person_sub.add_parser(
-        "circle", help="отметить человека как «своего» — признак значимости кадра")
-    person_circle.add_argument("id", type=int)
-    person_circle.add_argument("--out", action="store_true",
-                               help="снять отметку близкого круга")
-
-    sub.add_parser("deps",
-                   help="реестр зависимостей: что от чего зависит и что устарело")
-
-    significance_parser = sub.add_parser(
-        "significance", help="малозначимые кадры: где нет никого из близкого круга")
-    significance_sub = significance_parser.add_subparsers(
-        dest="significance_command", required=True)
-    significance_sub.add_parser("status", help="счётчики по состояниям значимости")
-    significance_list = significance_sub.add_parser(
-        "list", help="кадры одного состояния")
-    significance_list.add_argument(
-        "--verdict", default=significance.NO_CIRCLE,
-        choices=list(significance.VERDICTS),
-        help="какое состояние показать (по умолчанию кандидаты)")
-    significance_list.add_argument("--limit", type=int, default=50)
-
-    geo_parser = sub.add_parser("geo", help="координаты и места")
-    geo_sub = geo_parser.add_subparsers(dest="geo_command", required=True)
-    geo_extract = geo_sub.add_parser(
-        "extract", help="прочитать GPS-теги и определить происхождение координаты")
-    geo_extract.add_argument("--restart", action="store_true",
-                             help="перечитать все файлы с координатами")
-    geo_cluster = geo_sub.add_parser(
-        "cluster", help="привязать точки к местам и пересобрать автоматические места")
-    geo_cluster.add_argument("--eps", type=float, default=geo.DEFAULT_EPS_M,
-                             help=f"радиус соседства DBSCAN, м (по умолчанию "
-                                  f"{geo.DEFAULT_EPS_M:.0f})")
-    geo_cluster.add_argument("--min-samples", type=int, default=geo.DEFAULT_MIN_SAMPLES,
-                             help="минимум точек в кластере (по умолчанию "
-                                  f"{geo.DEFAULT_MIN_SAMPLES})")
-    geo_sub.add_parser("status", help="покрытие координатами по годам")
-
-    geo_index = geo_sub.add_parser(
-        "build-index", help="индекс географических названий для поиска по карте")
-    geo_index.add_argument("--force", action="store_true",
-                           help="пересобрать, даже если дамп справочника не менялся")
-
-    geo_import = geo_sub.add_parser(
-        "import-tracks", help="загрузить внешние треки (этап 7б.1)")
-    geo_import.add_argument("--only", default=None,
-                            help="только эти источники через запятую: "
-                                 "gpx,opengts,phonetrack,photo-exif")
-    geo_import.add_argument("--allow-stale", action="store_true",
-                            help="принять частичный прогон: часть источников "
-                                 "останется на прежних точках")
-    geo_offsets = geo_sub.add_parser(
-        "offsets", help="восстановить и подобрать поправки часов камер (7б.2)")
-    geo_offsets.add_argument("--no-solve", action="store_true",
-                             help="только восстановление из файлов кампании 2018, "
-                                  "без численного подбора")
-    geo_offset_set = geo_sub.add_parser(
-        "offsets-set", help="ручная поправка часов на съёмку: там, где подбирать не от чего")
-    geo_offset_set.add_argument("scope", help="ключ съёмки из geo groups целиком")
-    geo_offset_set.add_argument("offset", help="сдвиг часов камеры, например +3:00:00")
-    geo_zone = geo_sub.add_parser(
-        "zone", help="чувствительные геозоны: показ и выгрузка, не запись в файлы")
-    geo_zone.add_argument("--name", default=None, help="локальное название зоны")
-    geo_zone.add_argument("--at", default=None, metavar="ШИР,ДОЛ",
-                          help="центр зоны, например 55.75,37.60")
-    geo_zone.add_argument("--radius", type=float, default=None, metavar="М",
-                          help="радиус зоны в метрах")
-    geo_zone.add_argument("--policy", default="hide",
-                          choices=["hide", "coarsen", "allow"],
-                          help="что делать с координатой внутри зоны")
-    geo_zone.add_argument("--precision", type=int, default=None, metavar="N",
-                          help="знаков после запятой при policy=coarsen")
-    geo_zone.add_argument("--note", default=None, help="пояснение для себя")
-    geo_zone.add_argument("--remove", type=int, default=None, metavar="ID",
-                          help="удалить зону по идентификатору")
-
-    geo_calibration = geo_sub.add_parser(
-        "calibration",
-        help="кусочная шкала поправок часов камеры: отчёт, ничего не меняет")
-    geo_calibration.add_argument("--camera", default=None,
-                                 help="модель камеры; без неё — список камер")
-    geo_calibration.add_argument("--segments", type=int, default=3, metavar="N",
-                                 help="сколько отрезков показать (по умолчанию 3)")
-    geo_calibration.add_argument("--limit", type=int, default=20, metavar="N",
-                                 help="сколько изменяемых кадров перечислить")
-
-    geo_sub.add_parser("candidates", help="подобрать координаты по трекам (7б.3)")
-    geo_groups = geo_sub.add_parser("groups", help="съёмки, ждущие решения")
-    geo_groups.add_argument("--status", default="suggested",
-                            choices=["suggested", "confirmed", "rejected"])
-    geo_groups.add_argument("--limit", type=int, default=50)
-    geo_confirm = geo_sub.add_parser("confirm", help="принять координаты съёмки")
-    geo_confirm.add_argument("key", help="ключ съёмки из geo groups")
-    geo_reject = geo_sub.add_parser("reject", help="отклонить координаты съёмки")
-    geo_reject.add_argument("key")
-    geo_sub.add_parser("revoke-stale",
-                       help="снять подтверждения, устаревшие после коррекции даты")
-    geo_event = geo_sub.add_parser(
-        "place-event", help="ручная координата на всю папку (7б.5)")
-    geo_event.add_argument("--dir", required=True, help="папка относительно архива")
-    geo_event.add_argument("--lat", type=float, required=True)
-    geo_event.add_argument("--lon", type=float, required=True)
-    geo_event.add_argument("--radius", type=float, default=500.0,
-                           help="заявленная точность, м (по умолчанию 500)")
-    geo_event.add_argument("--overwrite", action="store_true",
-                           help="перезаписать и там, где координата уже есть")
-    geo_undo_place = geo_sub.add_parser(
-        "undo-place", help="проверить или отменить пакет ручных привязок")
-    geo_undo_place.add_argument("batch", help="номер пакета из geo place-event или истории")
-    geo_undo_place.add_argument("--apply", action="store_true",
-                                help="восстановить прежние координаты после повторной сверки")
-    geo_write = geo_sub.add_parser(
-        "export-write-job",
-        help="сформировать задание для ExifTool (7б.4): приложение само не пишет")
-    geo_write.add_argument("--backup", default=None,
-                           help="каталог с резервной копией затрагиваемых файлов")
-    geo_write.add_argument("--altitude", action="store_true",
-                           help="задание на очистку недостоверной высоты "
-                                "у файлов кампании 2018")
-    geo_verify = geo_sub.add_parser("verify-write", help="сверка задания с файлами")
-    geo_verify.add_argument("--manifest", required=True)
-    geo_verify.add_argument("--before", action="store_true",
-                            help="перед запуском ExifTool: исключить файлы, "
-                                 "изменившиеся после формирования задания")
-
-    places_parser = sub.add_parser("places", help="места: ручные и вычисленные")
-    places_sub = places_parser.add_subparsers(dest="places_command", required=True)
-    places_list = places_sub.add_parser("list", help="показать места")
-    places_list.add_argument("--all", action="store_true",
-                             help="включая слитые")
-    places_add = places_sub.add_parser(
-        "add", help="ручное место: «Дом», «Дача», «Работа»")
-    places_add.add_argument("name")
-    places_add.add_argument("lat", type=float)
-    places_add.add_argument("lon", type=float)
-    places_add.add_argument("--radius", type=float, default=300.0,
-                            help="радиус места, м (по умолчанию 300)")
-    places_add.add_argument("--include-in-clustering", action="store_true",
-                            help="не исключать место из кластеризации: по "
-                                 "умолчанию жилые места из неё выведены")
-    places_rename = places_sub.add_parser("rename", help="переименовать место")
-    places_rename.add_argument("id", type=int)
-    places_rename.add_argument("name")
-    places_radius = places_sub.add_parser("radius", help="изменить радиус места")
-    places_radius.add_argument("id", type=int)
-    places_radius.add_argument("radius", type=float)
-    places_merge = places_sub.add_parser("merge", help="слить одно место в другое")
-    places_merge.add_argument("source", type=int)
-    places_merge.add_argument("target", type=int)
-    places_split = places_sub.add_parser(
-        "split", help="разделить место более тонкой кластеризацией")
-    places_split.add_argument("id", type=int)
-    places_split.add_argument("--eps", type=float, default=50.0,
-                              help="радиус соседства, м (по умолчанию 50)")
-    places_split.add_argument("--min-samples", type=int, default=2)
-
-    serve_parser = sub.add_parser("serve", help="локальный интерфейс просмотра")
-    serve_parser.add_argument("--host", default=None,
-                              help="по умолчанию [web].host (127.0.0.1)")
-    serve_parser.add_argument("--port", type=int, default=None,
-                              help="по умолчанию [web].port (8765); 0 — свободный порт")
-    serve_parser.add_argument("--allow-non-loopback", action="store_true",
-                              help="осознанно выставить интерфейс за пределы машины")
-    serve_parser.add_argument(
-        "--socket", default=None,
-        help="слушать unix-сокет вместо TCP (за обратным прокси); "
-             "перекрывает [web].socket")
-
-    web_parser = sub.add_parser("web", help="настройка интерфейса")
-    web_sub = web_parser.add_subparsers(dest="web_command", required=True)
-    web_sub.add_parser("password",
-                       help="создать запись пароля для [web].password_hash")
-
-    export_parser = sub.add_parser("export", help="выгрузка результатов")
-    export_sub = export_parser.add_subparsers(dest="export_command", required=True)
-    export_dups = export_sub.add_parser("duplicates", help="duplicates.csv")
-    export_dups.add_argument("--format", default="csv", choices=["csv"])
-    export_dups.add_argument("--output", default=None, help="путь к файлу")
-    export_candidates = export_sub.add_parser(
-        "candidates", help="candidates-to-drop.csv: нулевые, битые, копии, худшие в сериях")
-    export_candidates.add_argument("--output", default=None, help="путь к файлу")
-
-    for name, help_text in (("timeline", "timeline.csv: дата, событие, люди, место"),
-                            ("labels", "labels.json: подтверждённые ручные решения"),
-                            ("places", "places.csv: места и число фотографий")):
-        parser_ = export_sub.add_parser(name, help=help_text)
-        parser_.add_argument("--output", default=None, help="путь к файлу")
-        gps = parser_.add_mutually_exclusive_group()
-        gps.add_argument("--gps-precision", type=int, choices=range(exports.EXACT_GPS_PRECISION),
-                             default=exports.DEFAULT_GPS_PRECISION,
-                             help="знаков после запятой в координатах "
-                                  f"(по умолчанию {exports.DEFAULT_GPS_PRECISION}, "
-                                  "около километра)")
-        gps.add_argument("--include-exact-gps", action="store_true",
-                             help="выгрузить точные координаты: чувствительный "
-                                  "артефакт, указывающий на дом")
-        if name == "timeline":
-            parser_.add_argument("--profile", choices=("standard", "share"), default="standard",
-                                 help="share: хронология для передачи без имён и путей")
-            parser_.add_argument("--date-detail", choices=exports.DATE_DETAIL,
-                                 help="точность даты в профиле share (по умолчанию month)")
-            parser_.add_argument("--place-detail", choices=("omit", "grid"),
-                                 help="география в профиле share (по умолчанию omit)")
-
-    purge_parser = sub.add_parser("purge", help="удаление производных данных")
-    purge_sub = purge_parser.add_subparsers(dest="purge_command", required=True)
-    purge_derived = purge_sub.add_parser(
-        "derived", help="миниатюры, превью, вырезки лиц и записи о них")
-    purge_scope = purge_derived.add_mutually_exclusive_group()
-    purge_scope.add_argument("--deleted", action="store_true",
-                             help="только производные файлов, которых больше нет")
-    purge_scope.add_argument("--all", action="store_true",
-                             help="весь кэш, включая сетевые превью")
-    purge_derived.add_argument("--embeddings", action="store_true",
-                               help="удалить и эмбеддинги лиц: это биометрия, "
-                                    "восстановимая только полным прогоном детектора")
-    purge_derived.add_argument("--dry-run", action="store_true",
-                               help="показать, что будет удалено")
-
-    trash_parser = sub.add_parser(
-        "trash", help="корзина: пакеты удалённых файлов, возврат и уничтожение")
-    trash_sub = trash_parser.add_subparsers(dest="trash_command", required=True)
-    trash_sub.add_parser("status", help="что лежит в корзине и сколько это весит")
-    trash_list = trash_sub.add_parser("list", help="пакеты удаления")
-    trash_list.add_argument("--batch", default=None,
-                            help="показать файлы одного пакета")
-    trash_list.add_argument("--limit", type=int, default=50)
-    trash_list.add_argument("--all-items", action="store_true",
-                            help="показать все файлы выбранного пакета")
-    trash_list.add_argument("--failures", action="store_true",
-                            help="показать только отказы выбранного пакета")
-    trash_restore = trash_sub.add_parser(
-        "restore", help="вернуть файлы пакета в архив со сверкой SHA-256")
-    trash_restore.add_argument("--batch", required=True)
-    trash_restore_plan = trash_sub.add_parser(
-        "restore-plan", help="проверить возврат по манифесту без базы")
-    trash_restore_plan.add_argument("--manifest", required=True, type=Path,
-                                    help="путь к manifest.jsonl пакета")
-    trash_restore_plan.add_argument("--archive-root", required=True, type=Path,
-                                    help="корень архива для проверки назначения")
-    trash_purge = trash_sub.add_parser(
-        "purge", help="уничтожить файлы корзины навсегда вместе с производными")
-    trash_purge.add_argument("--batch", default=None)
-    trash_purge.add_argument("--expired", action="store_true",
-                             help="пакеты старше [trash].keep_days")
-    trash_purge.add_argument("--all", action="store_true",
-                             help="все незакрытые пакеты")
-    trash_purge.add_argument("--yes", action="store_true",
-                             help="подтверждение: уничтожение необратимо")
-
-    scratch_parser = sub.add_parser(
-        "scratch", help="произвольная папка как временный архив")
-    scratch_sub = scratch_parser.add_subparsers(dest="scratch_command",
-                                                required=True)
-    scratch_open = scratch_sub.add_parser(
-        "open", help="открыть папку: свой индекс, свой lock, весь конвейер")
-    scratch_open.add_argument("path")
-    scratch_open.add_argument("--id", default=None,
-                              help="идентификатор архива (по умолчанию из имени папки)")
-    scratch_sub.add_parser("list", help="открытые временные архивы")
-    scratch_close = scratch_sub.add_parser(
-        "close", help="убрать индекс временного архива; папка не трогается")
-    scratch_close.add_argument("--id", required=True)
-    scratch_check = scratch_sub.add_parser(
-        "check", help="чего из временного архива ещё нет в основном")
-    scratch_check.add_argument("--id", required=True)
-    scratch_check.add_argument("--against", default="main",
-                               help="с каким архивом сравнивать")
-
-    copies_parser = sub.add_parser(
-        "copies", help="одно содержимое в разных архивах (только чтение)")
-    copies_parser.add_argument("--limit", type=int, default=100)
-
-    exif_parser = sub.add_parser(
-        "exif", help="запись метаданных в оригиналы: план, запись, откат")
-    exif_sub = exif_parser.add_subparsers(dest="exif_command", required=True)
-    for name, help_text in (("preview", "показать, что будет записано"),
-                            ("write", "записать в оригиналы (нужен --yes)")):
-        target = exif_sub.add_parser(name, help=help_text)
-        selection = target.add_mutually_exclusive_group()
-        selection.add_argument("--media", default=None,
-                               help="идентификаторы кадров через запятую")
-        selection.add_argument("--folder", default=None,
-                               help="папка архива целиком")
-        target.add_argument("--limit", type=int, default=500,
-                            help="потолок выборки по папке")
-        what = target.add_mutually_exclusive_group()
-        what.add_argument("--dates", action="store_true",
-                          help="записать действующую дату съёмки в EXIF")
-        what.add_argument("--file-date", action="store_true",
-                          help="поставить время изменения файла по дате съёмки")
-        target.add_argument("--tag", action="append", default=None,
-                            metavar="ИМЯ=ЗНАЧЕНИЕ",
-                            help="разрешённый тег: "
-                                 + ", ".join(sorted(exifwrite.WRITABLE_TAGS)))
-        target.add_argument("--allow-authoritative", action="store_true",
-                            help="переписать и те даты, что пришли из EXIF или "
-                                 "XMP: там уже есть показание камеры")
-        if name == "preview":
-            target.add_argument("--sidecar", action="store_true",
-                                help="выпустить XMP-предпросмотр рядом с отчётом")
-        else:
-            target.add_argument("--yes", action="store_true",
-                                help="подтверждение: файлы будут изменены")
-            target.add_argument("--large", action="store_true",
-                                help="снять потолок размера пакета")
-    exif_rollback = exif_sub.add_parser(
-        "rollback", help="вернуть прежние значения тегов пакета")
-    exif_rollback.add_argument("--batch", required=True)
-    exif_list = exif_sub.add_parser("list", help="пакеты записи и их состав")
-    exif_list.add_argument("--batch", default=None)
-    exif_list.add_argument("--all-items", action="store_true",
-                           help="показать все файлы выбранного пакета")
-    exif_list.add_argument("--failures", action="store_true",
-                           help="показать только отказы выбранного пакета")
-    exif_restore_plan = exif_sub.add_parser(
-        "restore-plan", help="проверить оригиналы и копии EXIF по манифесту без базы")
-    exif_restore_plan.add_argument("--manifest", required=True, type=Path)
-    exif_restore_plan.add_argument("--archive-root", required=True, type=Path)
-    exif_restore_plan.add_argument("--copies-root", required=True, type=Path,
-                                   help="каталог files внутри пакета копий EXIF")
-    exif_restore_plan.add_argument("--exiftool", default=None)
-
-    dates_parser = sub.add_parser("dates", help="действующая дата съёмки")
-    dates_sub = dates_parser.add_subparsers(dest="dates_command", required=True)
-    dates_mtime = dates_sub.add_parser(
-        "from-mtime", help="дата файла как действующая дата съёмки (в базу)")
-    dates_mtime.add_argument("--folder", default=None)
-    dates_mtime.add_argument("--limit", type=int, default=500)
-    dates_mtime.add_argument("--apply", action="store_true",
-                             help="поставить коррекции; без него — предпросмотр")
-
-    story_parser = sub.add_parser(
-        "story", help="семейные истории: компактная подборка кадров события")
-    story_sub = story_parser.add_subparsers(dest="story_command", required=True)
-    story_build = story_sub.add_parser(
-        "build", help="собрать подборку области и сохранить манифест")
-    story_build.add_argument("--event", help="папка события относительно архива")
-    story_build.add_argument("--day", help="день в формате ГГГГ-ММ-ДД")
-    story_build.add_argument("--place", type=int, help="идентификатор места")
-    story_build.add_argument("--title", help="название подборки")
-    story_build.add_argument("--limit", type=int, default=stories.DEFAULT_LIMIT,
-                             help=f"сколько кадров отобрать "
-                                  f"(по умолчанию {stories.DEFAULT_LIMIT})")
-    story_sub.add_parser("list", help="какие подборки уже собраны")
-    story_export = story_sub.add_parser(
-        "export", help="выпустить подборку файлом: HTML-галерея или PDF")
-    story_export.add_argument("id", type=int)
-    story_export.add_argument("--pdf", action="store_true",
-                              help="контактный лист PDF вместо HTML-галереи")
-    story_export.add_argument("--previews", action="store_true",
-                              help="HTML из готовых превью с увеличением кадров")
-    story_export.add_argument("--captions",
-                              help="явно выбрать подписи: none либо date,name,reason,manual через запятую")
-    story_export.add_argument("--budget-mb", type=float,
-                              help="максимальный размер HTML из превью в МиБ")
-    story_export.add_argument("--dry-run", action="store_true",
-                              help="проверить превью и размер, не создавая файл")
-
-    privacy_parser = sub.add_parser(
-        "privacy", help="карта мест хранения личных данных и подготовка к передаче")
-    privacy_sub = privacy_parser.add_subparsers(dest="privacy_command", required=True)
-    privacy_sub.add_parser(
-        "audit", help="где сейчас лежат личные данные и сколько их (ничего не удаляет)")
-    privacy_sub.add_parser(
-        "exports", help="какие выпущенные выгрузки устарели по нынешним геозонам")
-    privacy_person = privacy_sub.add_parser(
-        "person", help="где лежат данные одного человека (ничего не удаляет)")
-    privacy_person.add_argument("id", type=int, help="идентификатор справочника")
-    privacy_verify = privacy_sub.add_parser(
-        "verify", help="перепроверить квитанцию удаления: не вернулись ли остатки")
-    privacy_verify.add_argument("receipt", help="путь к файлу квитанции")
-    privacy_wipe = privacy_sub.add_parser(
-        "wipe", help="уничтожение личных данных этой машины, включая активную базу")
-    privacy_wipe.add_argument("--machine", action="store_true",
-                              help="обязательный явный выбор области: эта машина")
-    privacy_wipe.add_argument("--dry-run", action="store_true",
-                              help="показать, что будет уничтожено")
-    privacy_wipe.add_argument("--yes", action="store_true",
-                              help="подтверждение: операция необратима")
-
-    errors_parser = sub.add_parser("errors", help="ошибки обработки файлов")
-    errors_sub = errors_parser.add_subparsers(dest="errors_command", required=True)
-    errors_list = errors_sub.add_parser("list", help="открытые ошибки")
-    errors_list.add_argument("--limit", type=int, default=20)
-    errors_list.add_argument("--verbose", action="store_true")
-    errors_retry = errors_sub.add_parser("retry", help="повторить обработку")
-    errors_retry.add_argument("--transient", action="store_true",
-                              help="только временные ошибки")
-    errors_retry.add_argument("--dry-run", action="store_true")
-
-    inventory_parser = sub.add_parser("inventory", help="инвентаризация архива и замеры")
-    inventory_parser.add_argument("--sample-size", type=int, default=300)
-    inventory_parser.add_argument("--bench-files", type=int, default=60)
-    inventory_parser.add_argument("--bench-workers", default="1,2,4,8,16")
-    inventory_parser.add_argument("--skip-bench", action="store_true")
-    inventory_parser.add_argument("--seed", type=int, default=20260802)
-
-    jobs_parser = sub.add_parser("jobs", help="состояние заданий")
-    jobs_sub = jobs_parser.add_subparsers(dest="jobs_command", required=True)
-    status_parser = jobs_sub.add_parser("status", help="счётчики по этапам")
-    status_parser.add_argument("--refresh", action="store_true",
-                               help="пересчитать признак stale (этап 2)")
-
-    backup_parser = sub.add_parser("backup", help="резервные копии БД")
-    backup_sub = backup_parser.add_subparsers(dest="backup_command", required=True)
-    backup_sub.add_parser("create", help="создать копию через backup API")
-    verify_parser = backup_sub.add_parser("verify", help="проверить копию")
-    verify_parser.add_argument("path", nargs="?", default=None,
-                               help="файл копии (по умолчанию последняя)")
-    drill_parser = backup_sub.add_parser(
-        "drill", help="развернуть копию и убедиться, что из неё поднимается база")
-    drill_parser.add_argument("path", nargs="?", default=None,
-                              help="файл копии (по умолчанию последняя)")
-
-    health_parser = sub.add_parser(
-        "health", help="готовность системы: данные, приватность, хранилища, расчёты")
-    health_parser.add_argument("--json", action="store_true")
-
-    cache_parser = sub.add_parser("cache", help="контейнеры производного кэша")
-    cache_sub = cache_parser.add_subparsers(dest="cache_command", required=True)
-    cache_sub.add_parser("status", help="что лежит в контейнерах и сколько мусора")
-    cache_fsck = cache_sub.add_parser(
-        "fsck", help="согласованность индекса и контейнеров (ничего не чинит)")
-    cache_fsck.add_argument("--kind", choices=["thumbnails", "face-crops"],
-                            default=None)
-    cache_pack = cache_sub.add_parser(
-        "pack", help="упаковать накопленный кэш или компактировать контейнеры")
-    cache_pack.add_argument("cache_action", choices=["build", "compact"],
-                            nargs="?", default="build")
-    cache_pack.add_argument("--kind", choices=["thumbnails", "face-crops"],
-                            default=None)
-    cache_pack.add_argument("--limit", type=int, default=None,
-                            help="не больше стольких объектов за прогон")
-    cache_pack.add_argument(
-        "--diverged", action="store_true",
-        help="только для compact: взять и контейнеры, у которых файл длиннее, "
-             "чем помнит индекс (след оборванной записи), при любой доле "
-             "живого. Объекты, известные индексу, переносятся в новый "
-             "контейнер и сохраняются; хвост без строк индекса пропадает "
-             "вместе с прежним файлом. Файлы без строки в индексе и "
-             "контейнеры короче индекса флаг не берёт")
-
-    map_parser = sub.add_parser("map", help="подложка карты и офлайн-пакет")
-    map_sub = map_parser.add_subparsers(dest="map_command", required=True)
-    map_sub.add_parser("status", help="откуда берётся подложка и что в пакете")
-    pack_parser = map_sub.add_parser(
-        "pack", help="собрать офлайн-пакет из накопленного кэша тайлов")
-    pack_parser.add_argument("pack_command", choices=["build"], nargs="?",
-                             default="build")
-    pack_parser.add_argument("--container", default=None,
-                             help="путь контейнера (по умолчанию [map].pack)")
-    pack_parser.add_argument("--zoom", default=None,
-                             help="диапазон зумов, например 5-12")
-    pack_parser.add_argument("--replace", action="store_true",
-                             help="пересобрать существующий пакет поверх прежнего")
-
-    recovery_parser = sub.add_parser(
-        "recovery", help="переносимый пакет ручных решений: выпуск и отчёт")
-    recovery_parser.add_argument("recovery_action",
-                                 choices=["export", "plan", "apply"],
-                                 nargs="?", default="export")
-    recovery_parser.add_argument("--file", default=None, metavar="ФАЙЛ",
-                                 help="путь пакета (по умолчанию в exports)")
-    recovery_parser.add_argument("--with-prototypes", action="store_true",
-                                 help="включить эталоны лиц — это биометрия")
-    recovery_parser.add_argument("--classes", default=None, metavar="СПИСОК",
-                                 help="что применять через запятую "
-                                      "(apply; по умолчанию person,assignment)")
-    recovery_parser.add_argument("--write", action="store_true",
-                                 help="apply: применить по-настоящему "
-                                      "(без флага — холостой прогон)")
-
-    scrub_parser = sub.add_parser(
-        "scrub", help="проверка целостности оригиналов и контейнеров кэша")
-    scrub_parser.add_argument("--sample", type=int, default=None, metavar="N",
-                              help="проверить N кадров детерминированной выборки")
-    scrub_parser.add_argument("--full", action="store_true",
-                              help="обойти архив целиком")
-    scrub_parser.add_argument("--restart", action="store_true",
-                              help="начать обход сначала, забыв checkpoint")
-    scrub_parser.add_argument("--no-packs", action="store_true",
-                              help="не трогать контейнеры производного кэша")
-    scrub_parser.add_argument("--plan", type=int, default=None, metavar="КАДР",
-                              help="план восстановления одного кадра по репликам")
-    scrub_parser.add_argument("--replica", action="append", default=None,
-                              metavar="ПУТЬ",
-                              help="корень реплики для --plan (можно повторять)")
-    scrub_parser.add_argument("--output", default=None, metavar="ФАЙЛ",
-                              help="куда записать план (по умолчанию в reports)")
-
-    reconcile_parser = sub.add_parser(
-        "reconcile",
-        help="сверить внешнюю папку с архивом за период: что есть, чего нет")
-    reconcile_parser.add_argument("source", help="идентификатор временного "
-                                                 "архива из photoorg archives")
-    reconcile_parser.add_argument("--since", default=None, metavar="ГГГГ-ММ-ДД")
-    reconcile_parser.add_argument("--until", default=None, metavar="ГГГГ-ММ-ДД")
-    reconcile_parser.add_argument("--camera", default=None,
-                                  help="только кадры этой модели камеры")
-    reconcile_parser.add_argument("--limit", type=int, default=20, metavar="N",
-                                  help="сколько новых кадров перечислить")
-    reconcile_parser.add_argument("--hash", action="store_true",
-                                  help="достроить недостающие SHA-256 у внешней "
-                                       "папки: без них сверять нечем")
-    reconcile_parser.add_argument("--output", default=None, metavar="ФАЙЛ",
-                                  help="записать список нового построчно")
-    reconcile_parser.add_argument("--mark", default=None, metavar="ГГГГ-ММ",
-                                  help="оставить в календаре отметку о проверке "
-                                       "источника за этот месяц")
-    reconcile_parser.add_argument("--session", default=None, metavar="ГГГГ-ММ",
-                                  help="открыть или обновить сеанс сверки "
-                                       "этого месяца с этим источником")
-    reconcile_parser.add_argument("--verdict", default=None,
-                                  choices=["checked", "needs-import"],
-                                  help="решение о сеансе: источник проверен "
-                                       "либо нужен перенос вне photoorg")
-    reconcile_parser.add_argument("--note", default=None,
-                                  help="пояснение к решению сеанса")
-
-    together_parser = sub.add_parser(
-        "together", help="кто попадал в кадр вместе: пары по кадрам и годам")
-    together_parser.add_argument("--min", type=int, default=1, metavar="N",
-                                 help="не меньше N общих кадров")
-    together_parser.add_argument("--person", type=int, default=None,
-                                 help="только пары с этим человеком")
-
-    calendar_parser = sub.add_parser(
-        "calendar", help="полнота архива по месяцам и список пропусков")
-    calendar_parser.add_argument("--camera", default=None,
-                                 help="только кадры этой модели камеры")
-    calendar_parser.add_argument("--person", type=int, default=None,
-                                 help="только кадры с подтверждённым человеком")
-    calendar_parser.add_argument("--place", type=int, default=None,
-                                 help="только кадры этого места")
-
-    accept_parser = sub.add_parser(
-        "accept", help="отметка о выполненной приёмке необратимых операций")
-    accept_action = accept_parser.add_mutually_exclusive_group()
-    accept_action.add_argument("--note", default=None,
-                               help="что именно проверено на копиях архива")
-    accept_action.add_argument("--revoke", action="store_true",
-                               help="снять отметку — корзина и запись EXIF закроются")
-
-    return parser
+def cmd_dates_revoke(config: Config, args: argparse.Namespace) -> int:
+    try:
+        count = _places_write(config, lambda conn: review.revoke_override(conn, args.id))
+    except locking.LockBusy as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_BUSY
+    except review.ReviewError as exc:
+        print(f"Отказ: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"Коррекция {args.id} отменена. Даты пересчитаны у {count} кадров.")
+    return EXIT_OK
 
 
 # Таблица команд вместо каскада `if`. Ключ — (команда, подкоманда), где `None`
@@ -5996,6 +4077,8 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS: dict[tuple[str, str | None], object] = {
     ("init", None): cmd_init,
     ("archives", None): cmd_archives,
+    ("config", "check"): cmd_config_check,
+    ("archive", "rebind"): cmd_archive_rebind,
     ("next", None): cmd_next,
     ("doctor", None): cmd_doctor,
     ("scan", None): cmd_scan,
@@ -6090,6 +4173,7 @@ COMMANDS: dict[tuple[str, str | None], object] = {
     ("exif", "restore-plan"): cmd_exif_restore_plan,
     ("exif", None): cmd_exif_list,
 
+    ("dates", "revoke"): cmd_dates_revoke,
     ("dates", None): cmd_dates_from_mtime,
 
     ("story", "build"): cmd_story_build,
@@ -6106,6 +4190,7 @@ COMMANDS: dict[tuple[str, str | None], object] = {
     ("errors", None): cmd_errors_retry,
 
     ("backup", "create"): cmd_backup_create,
+    ("backup", "gc"): cmd_backup_gc,
     ("backup", "drill"): cmd_backup_drill,
     ("backup", None): cmd_backup_verify,
     ("health", None): cmd_health,
@@ -6137,23 +4222,46 @@ def dispatch(config: Config | None, args: argparse.Namespace) -> int:
     return handler(config, args)
 
 
-def _select_config(args: argparse.Namespace) -> Config:
-    """Какой архив обслуживает эта команда.
-
-    Явный `--config` продолжает означать ровно то, что означал: этот файл и
-    никакой другой. Рабочее пространство подключается там, где файл не назван, —
-    тогда `--archive` выбирает архив, а без него берётся первый из
-    `photoorg.toml`. Если файла пространства нет вовсе, поведение прежнее.
-    """
-    if args.config:
-        if args.archive:
-            raise ConfigError(
-                "--config и --archive вместе не имеют смысла: первый называет "
-                "конкретный файл конфигурации, второй выбирает архив из "
-                "photoorg.toml. Оставьте один.")
-        return load(args.config)
+def _run_all_archives(args: argparse.Namespace) -> int:
+    if args.config or args.archive:
+        raise ConfigError("--all несовместим с --config и --archive.")
     space = workspace.load()
-    return space.config(args.archive)
+    entries = [entry for entry in space.archives if args.include_scratch or not entry.scratch]
+    as_json = args.command == "doctor" and (args.json or args.json_output is not None)
+    target = args.json_output if as_json else None
+    collection_marker = '{"format": "photoorg-doctor-workspace-v1",'
+    if target is not None:
+        for entry in space.archives:
+            check_output_target(entry.load(space.root), "--json-output", target,
+                                marker=collection_marker)
+    reports = {}
+    status = EXIT_OK
+    for entry in entries:
+        try:
+            config = entry.load(space.root)
+            if as_json:
+                options = argparse.Namespace(**vars(args))
+                options.json, options.json_output = True, None
+                with redirect_stdout(io.StringIO()) as buffer:
+                    code = cmd_doctor(config, options)
+                reports[entry.id] = {"exit": code, "checks": json.loads(buffer.getvalue())}
+            else:
+                print(f"Архив {entry.id}")
+                code = dispatch(config, args)
+                print(f"{entry.id}: {'готово' if code == EXIT_OK else f'код {code}'}")
+            status = max(status, code)
+        except (ConfigError, locking.LockBusy, OSError, ValueError, sqlite3.Error) as exc:
+            print(f"{entry.id}: {exc}", file=sys.stderr)
+            status = max(status, EXIT_ERROR)
+            reports[entry.id] = {"exit": EXIT_ERROR}
+    if as_json:
+        report = {"format": "photoorg-doctor-workspace-v1", "archives": reports}
+        payload = json.dumps(report, ensure_ascii=False) + "\n"
+        if target is None:
+            print(payload, end="")
+        else:
+            fileops.publish_text(target, payload)
+    return status
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -6167,8 +4275,14 @@ def main(argv: list[str] | None = None) -> int:
         return dispatch(None, args)
 
     try:
+        if args.command == "config":
+            return dispatch(None, args)
+        if getattr(args, "all_archives", False):
+            return _run_all_archives(args)
+        if getattr(args, "include_scratch", False):
+            raise ConfigError("--include-scratch требует --all.")
         config = _select_config(args)
-    except ConfigError as exc:
+    except (ConfigError, OSError, ValueError) as exc:
         print(f"Конфигурация: {exc}", file=sys.stderr)
         return EXIT_CONFIG
 

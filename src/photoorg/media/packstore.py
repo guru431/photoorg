@@ -36,10 +36,9 @@ r"""Производный кэш в контейнерах вместо дес�
 завершалось пятисоткой каждый раз, когда вырезка успела попасть в контейнер
 (обнаружено 2026-08-09 на рабочем сервере).
 
-**Чтение сперва смотрит в пофайловый кэш.** Упаковка — состояние, в которое
+**Чтение сперва смотрит в локальный индекс контейнеров.** Упаковка — состояние, в которое
 архив переходит постепенно, и промежуточное состояние «часть объектов ещё
-россыпью» обязано работать. Обратный порядок означал бы, что во время миграции
-интерфейс показывает серые прямоугольники.
+россыпью» обязано работать: при промахе индекса чтение ищет файл на шаре.
 """
 
 from __future__ import annotations
@@ -47,15 +46,20 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import paths
+from .. import db, paths
 
 #: Потолок одного контейнера. Полтора гигабайта — компромисс: меньше даёт много
 #: файлов обратно, больше делает компактирование одного пакета долгим.
 PACK_MAX_BYTES = 1536 * 1024 * 1024
+FACE_PACK_MAX_BYTES = 32 * 1024 * 1024
+MAX_OBJECT_BYTES = 16 * 1024 * 1024
+HANDLE_CAPACITY = 16
+HANDLE_TTL = 15.0
 
 #: Ниже какой доли живого объёма пакет имеет смысл переписывать. Половина: при
 #: 0.9 компактирование не окупает чтения и записи гигабайта.
@@ -146,26 +150,11 @@ def index_path(config) -> Path:
     return config.storage.database.with_name("cache-index.sqlite3")
 
 
-def _newer_than(mtime_ns: int, created_at: str) -> bool:
-    """Появился ли файл после надгробия. Неразобранное время — «нет».
-
-    `datetime('now')` в SQLite отдаёт UTC без пояса и **с точностью до секунды**;
-    `st_mtime_ns` — эпоху с наносекундами. Поэтому время файла тоже округляется
-    вниз до секунды: иначе файл, удалённый в ту же секунду, в которой он был
-    записан, выглядел бы новее собственного надгробия. Строгое сравнение целых
-    секунд означает, что при любом сомнении — совпавшая секунда, неразобранная
-    строка, разошедшиеся часы шары и этой машины — файл считается старым и
-    удаляется: производное пересчитывается, а биометрия на диске не исчезает.
-    """
-    try:
-        moment = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError):
-        return False
-    return mtime_ns // 1_000_000_000 > int(
-        moment.replace(tzinfo=timezone.utc).timestamp())
+def _pack_limit(kind: str) -> int:
+    return FACE_PACK_MAX_BYTES if kind == KIND_FACE_CROPS else PACK_MAX_BYTES
 
 
-def _by_pack_size(rows: list[dict]) -> list[list[dict]]:
+def _by_pack_size(rows: list[dict], maximum: int) -> list[list[dict]]:
     """Режет перенос на порции по `PACK_MAX_BYTES` — по одной на контейнер.
 
     Считается по длинам из индекса, то есть по верхней оценке: часть объектов до
@@ -179,7 +168,7 @@ def _by_pack_size(rows: list[dict]) -> list[list[dict]]:
     size = 0
     for row in rows:
         length = int(row["length"])
-        if current and size + length > PACK_MAX_BYTES:
+        if current and size + length > maximum:
             groups.append(current)
             current, size = [], 0
         current.append(row)
@@ -226,13 +215,53 @@ class Stats:
         return max(0, self.bytes - self.live)
 
 
+def ranged_object(offset, length, maximum: int) -> bool:
+    return (isinstance(offset, int) and offset >= 0 and isinstance(length, int)
+            and 0 < length <= maximum)
+
+
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _create_file = _kernel.CreateFileW
+    _create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _create_file.restype = wintypes.HANDLE
+    _close_handle = _kernel.CloseHandle
+    _close_handle.argtypes = [wintypes.HANDLE]
+    _close_handle.restype = wintypes.BOOL
+
+    def _open_reader(path: str) -> int:
+        # GENERIC_READ, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING.
+        handle = _create_file(path, 0x80000000, 0x7, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            _close_handle(handle)
+            raise
+else:
+    def _open_reader(path: str) -> int:
+        return os.open(path, os.O_RDONLY)
+
+
+@dataclass
+class _Reader:
+    descriptor: int
+    position_lock: threading.Lock
+    last_use: float
+
+
 class PackStore:
     """Контейнеры кэша и индекс к ним. Один экземпляр на процесс.
 
-    Дескрипторы контейнеров открываются лениво и держатся открытыми: открытие
-    файла на SMB стоит те самые десятки миллисекунд, ради экономии которых всё
-    и затевалось. Чтение идёт `seek + read` под замком — `os.pread` на Windows
-    отсутствует, а проект Windows-only.
+    Обычные контейнеры читаются через небольшой пул. У вырезок лиц отдельное
+    чтение без долгоживущего дескриптора, чтобы переупаковка освобождала место.
+    SQLite-чтение идёт отдельным соединением и видит завершённые записи.
 
     Замков два, и путать их нельзя. `_lock` защищает словарь дескрипторов;
     `_writes` — транзакции индекса. Соединение с индексом одно на процесс и
@@ -250,7 +279,9 @@ class PackStore:
         self.read_only = read_only
         self._lock = threading.Lock()
         self._writes = threading.RLock()
-        self._handles: dict[tuple[str, int], object] = {}
+        self._handles: OrderedDict[tuple[str, int], _Reader] = OrderedDict()
+        self._handle_timer: threading.Timer | None = None
+        self._read_lock = threading.Lock()
 
         # Индекс открывается на запись в обоих режимах: `read_only` запрещает
         # трогать контейнеры, а не строку индекса (см. шапку модуля). Схема и
@@ -287,6 +318,9 @@ class PackStore:
                 "AND name = 'pack_tombstones'").fetchone() is None:
             self._conn.executescript(TOMBSTONES)
             self._conn.commit()
+        self._read_conn = sqlite3.connect(db.file_uri(self.index_path, "mode=ro"), uri=True,
+                                          check_same_thread=False, timeout=30)
+        self._read_conn.row_factory = sqlite3.Row
 
     # --- пути ---------------------------------------------------------------
 
@@ -298,11 +332,22 @@ class PackStore:
 
     # --- чтение -------------------------------------------------------------
 
+    def _query(self, query: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._read_lock:
+            return self._read_conn.execute(query, params).fetchall()
+
     def locate(self, kind: str, key: str) -> tuple[int, int, int] | None:
-        row = self._conn.execute(
-            "SELECT pack, offset, length FROM pack_objects WHERE kind = ? AND key = ?",
-            (kind, key)).fetchone()
-        return (row["pack"], row["offset"], row["length"]) if row else None
+        rows = self._query(
+            "SELECT o.pack, o.offset, o.length FROM pack_objects o "
+            "JOIN pack_files p ON p.kind = o.kind AND p.number = o.pack "
+            "WHERE o.kind = ? AND o.key = ? AND o.offset + o.length <= p.bytes",
+            (kind, key))
+        if not rows:
+            return None
+        number, offset, length = rows[0]
+        if not ranged_object(offset, length, MAX_OBJECT_BYTES):
+            return None
+        return number, offset, length
 
     def has(self, kind: str, key: str) -> bool:
         return self.locate(kind, key) is not None
@@ -312,21 +357,82 @@ class PackStore:
         if entry is None:
             return None
         number, offset, length = entry
-        with self._lock:
-            handle = self._handles.get((kind, number))
-            if handle is None:
-                target = paths.extended(str(self.pack_path(kind, number)))
-                try:
-                    handle = open(target, "rb")  # noqa: SIM115 — живёт до close()
-                except OSError:
-                    return None
-                self._handles[(kind, number)] = handle
+        pack = (kind, number)
+        target = paths.extended(str(self.pack_path(*pack)))
+        for _ in range(2):
+            reader = None
             try:
-                handle.seek(offset)
-                data = handle.read(length)
-            except (OSError, ValueError):
-                return None
-        return data if len(data) == length else None
+                descriptor, reader = self._borrow(pack, target)
+                try:
+                    if hasattr(os, "pread"):
+                        data = os.pread(descriptor, length, offset)
+                    else:
+                        with reader.position_lock:
+                            os.lseek(descriptor, offset, os.SEEK_SET)
+                            data = os.read(descriptor, length)
+                finally:
+                    os.close(descriptor)
+                if len(data) != length:
+                    return None
+                if kind == KIND_FACE_CROPS and self.locate(kind, key) != entry:
+                    return None
+                return data
+            except OSError:
+                self._forget_handle(pack, reader)
+        return None
+
+    def _borrow(self, pack: tuple[str, int], target: str) -> tuple[int, _Reader]:
+        if pack[0] == KIND_FACE_CROPS:
+            reader = _Reader(_open_reader(target), threading.Lock(), time.monotonic())
+            return reader.descriptor, reader
+        with self._lock:
+            reader = self._handles.get(pack)
+            if reader is not None:
+                reader.last_use = time.monotonic()
+                self._handles.move_to_end(pack)
+                return os.dup(reader.descriptor), reader
+        opened = _open_reader(target)
+        with self._lock:
+            reader = self._handles.get(pack)
+            if reader is None:
+                reader = _Reader(opened, threading.Lock(), time.monotonic())
+                self._handles[pack] = reader
+                if len(self._handles) > HANDLE_CAPACITY:
+                    _, oldest = self._handles.popitem(last=False)
+                    os.close(oldest.descriptor)
+                if self._handle_timer is None:
+                    self._schedule_expiry(HANDLE_TTL)
+            else:
+                os.close(opened)
+                reader.last_use = time.monotonic()
+                self._handles.move_to_end(pack)
+            return os.dup(reader.descriptor), reader
+
+    def _schedule_expiry(self, delay: float) -> None:
+        timer = threading.Timer(delay, self._expire_handles)
+        timer.daemon = True
+        self._handle_timer = timer
+        timer.start()
+
+    def _expire_handles(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            self._handle_timer = None
+            while self._handles:
+                key, reader = next(iter(self._handles.items()))
+                remaining = reader.last_use + HANDLE_TTL - now
+                if remaining > 0:
+                    self._schedule_expiry(remaining)
+                    break
+                self._handles.pop(key)
+                os.close(reader.descriptor)
+
+    def _forget_handle(self, pack: tuple[str, int], reader: _Reader | None = None) -> None:
+        with self._lock:
+            current = self._handles.get(pack)
+            if current is not None and (reader is None or reader is current):
+                self._handles.pop(pack)
+                os.close(current.descriptor)
 
     # --- запись -------------------------------------------------------------
 
@@ -411,7 +517,7 @@ class PackStore:
         row = self._conn.execute(
             "SELECT number, bytes FROM pack_files WHERE kind = ? "
             "ORDER BY number DESC LIMIT 1", (kind,)).fetchone()
-        if row is not None and row["bytes"] < PACK_MAX_BYTES:
+        if row is not None and row["bytes"] < _pack_limit(kind):
             return int(row["number"]), int(row["bytes"])
         return self._start_pack(kind), 0
 
@@ -439,6 +545,23 @@ class PackStore:
         # от размера, прочитанного в начале: вторая дописка того же процесса
         # увидела бы файл длиннее индекса и отказала бы ложным расхождением.
         with self._writes:
+            if kind == KIND_FACE_CROPS and moving_from is None:
+                indexed = 0
+                batch = []
+                _, size = self._open_pack(kind)
+                for key, data in items:
+                    if size and size + len(data) > _pack_limit(kind):
+                        if batch:
+                            indexed += self._append(kind, batch, progress=progress,
+                                                    moving_from=None)
+                            batch = []
+                        self._start_pack(kind)
+                        size = 0
+                    batch.append((key, data))
+                    size += len(data)
+                if batch:
+                    indexed += self._append(kind, batch, progress=progress, moving_from=None)
+                return indexed
             return self._append(kind, items, progress=progress,
                                 moving_from=moving_from)
 
@@ -500,6 +623,8 @@ class PackStore:
                     f"остаются россыпью и читаются оттуда. {way_out} Все "
                     "расхождения покажет photoorg cache fsck.")
             for count, (key, data) in enumerate(items, start=1):
+                if not 0 < len(data) <= MAX_OBJECT_BYTES:
+                    raise PackError(f"Недопустимый размер объекта: {len(data)} байт")
                 out.write(data)
                 added.append((kind, key, number, offset, len(data)))
                 offset += len(data)
@@ -518,7 +643,9 @@ class PackStore:
         try:
             if moving_from is None:
                 for _, key, pack, offset, length in added:
-                    if self.buried(kind, key):
+                    if self._conn.execute(
+                            "SELECT 1 FROM pack_tombstones WHERE kind = ? AND key = ?",
+                            (kind, key)).fetchone() is not None:
                         # Ключ удалён человеком, пока байты шли в контейнер.
                         # Строку не создаём: объект остаётся недостижимым, его
                         # байты вернёт компактирование.
@@ -570,7 +697,7 @@ class PackStore:
             raise
         return indexed
 
-    def drop(self, kind: str, key: str) -> bool:
+    def drop(self, kind: str, key: str, *, tombstone: bool = True) -> bool:
         """Убирает объект из индекса. Место возвращает компактирование.
 
         Разрешено и тому, кто открыл хранилище на чтение: контейнер при этом не
@@ -595,10 +722,14 @@ class PackStore:
         with self._writes:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
-                    "INSERT INTO pack_tombstones (kind, key, created_at) "
-                    "VALUES (?,?,datetime('now')) ON CONFLICT(kind, key) DO NOTHING",
-                    (kind, key))
+                if tombstone:
+                    self._conn.execute(
+                        "INSERT INTO pack_tombstones (kind, key, created_at) "
+                        "VALUES (?,?,datetime('now')) ON CONFLICT(kind, key) DO NOTHING",
+                        (kind, key))
+                else:
+                    self._conn.execute(
+                        "DELETE FROM pack_tombstones WHERE kind = ? AND key = ?", (kind, key))
                 cursor = self._conn.execute(
                     "DELETE FROM pack_objects WHERE kind = ? AND key = ? "
                     "RETURNING pack, length", (kind, key))
@@ -633,15 +764,15 @@ class PackStore:
 
     def tombstone_at(self, kind: str, key: str) -> str | None:
         """Когда поставлено надгробие ключа, если оно есть (UTC, `datetime('now')`)."""
-        row = self._conn.execute(
+        rows = self._query(
             "SELECT created_at FROM pack_tombstones WHERE kind = ? AND key = ?",
-            (kind, key)).fetchone()
-        return str(row["created_at"]) if row else None
+            (kind, key))
+        return str(rows[0]["created_at"]) if rows else None
 
     def buried(self, kind: str, key: str) -> bool:
-        return self._conn.execute(
+        return bool(self._query(
             "SELECT 1 FROM pack_tombstones WHERE kind = ? AND key = ?",
-            (kind, key)).fetchone() is not None
+            (kind, key)))
 
     # --- обслуживание -------------------------------------------------------
 
@@ -656,13 +787,18 @@ class PackStore:
         return [Stats(kind=row["kind"], packs=int(row["packs"] or 0),
                       objects=int(row["objects"] or 0),
                       bytes=int(row["bytes"] or 0), live=int(row["live"] or 0))
-                for row in self._conn.execute(query, params)]
+                for row in self._query(query, params)]
 
     def compactable(self, kind: str) -> list[int]:
         """Контейнеры, где живого меньше `COMPACT_BELOW` от объёма."""
-        return [int(row["number"]) for row in self._conn.execute(
+        return [int(row["number"]) for row in self._query(
             "SELECT number, bytes, live FROM pack_files WHERE kind = ? AND bytes > 0",
             (kind,)) if row["live"] < row["bytes"] * COMPACT_BELOW]
+
+    def has_dead_space(self, kind: str) -> bool:
+        return bool(self._query(
+            "SELECT 1 FROM pack_files WHERE kind = ? AND bytes > live LIMIT 1", (kind,))
+            or self.overlong(kind))
 
     def overlong(self, kind: str) -> list[int]:
         """Контейнеры, у которых файл длиннее, чем помнит индекс.
@@ -674,7 +810,7 @@ class PackStore:
         у него нет лишнего, у него не хватает своего.
         """
         found = []
-        for row in self._conn.execute(
+        for row in self._query(
                 "SELECT number, bytes FROM pack_files WHERE kind = ? "
                 "ORDER BY number", (kind,)):
             target = paths.extended(str(self.pack_path(kind, int(row["number"]))))
@@ -686,7 +822,8 @@ class PackStore:
                 found.append(int(row["number"]))
         return found
 
-    def compact(self, kind: str, *, progress=None, diverged: bool = False) -> dict:
+    def compact(self, kind: str, *, progress=None, diverged: bool = False,
+                all_waste: bool = False) -> dict:
         """Переписывает разрежённые контейнеры в новый и удаляет прежние.
 
         Порядок: сперва живое переносится и индекс обновляется, и только после
@@ -741,7 +878,23 @@ class PackStore:
         if self.read_only:
             raise PackError("хранилище открыто только на чтение")
         numbers = self.compactable(kind)
-        if diverged:
+        # Нулевой контейнер после отказа уборки можно безопасно выбросить.
+        # Ненулевой хвост в контейнере с bytes=0 требует разрешения diverged.
+        for row in self._query(
+                "SELECT number FROM pack_files WHERE kind = ? AND bytes = 0", (kind,)):
+            number = row["number"]
+            try:
+                size = self.pack_path(kind, number).stat().st_size
+            except FileNotFoundError:
+                size = 0
+            except OSError:
+                continue
+            if size == 0:
+                numbers.append(number)
+        if all_waste:
+            numbers = sorted({*numbers, *(row["number"] for row in self._query(
+                "SELECT number FROM pack_files WHERE kind = ? AND bytes > live", (kind,)))})
+        if diverged or all_waste:
             numbers = sorted({*numbers, *self.overlong(kind)})
         if not numbers:
             return {"packs": 0, "moved": 0, "freed": 0, "dropped": 0,
@@ -776,9 +929,10 @@ class PackStore:
                     continue
                 data = self.read(kind, row["key"])
                 if data is None:
-                    # Пропуск фиксируется, а не проглатывается: объект жив по
-                    # индексу, и удалять его контейнер после этого нельзя.
-                    unreadable.append(row["key"])
+                    if self.locate(kind, row["key"]) is None and self.buried(kind, row["key"]):
+                        dropped.append(row["key"])
+                    else:
+                        unreadable.append(row["key"])
                     continue
                 if progress and count % 500 == 0:
                     progress(count, len(rows))
@@ -796,7 +950,7 @@ class PackStore:
                 # обещание шапки модуля — не соблюдался вовсе; следующее
                 # компактирование читало и писало весь объём разом (FINDINGS,
                 # 2026-08-30).
-                for group in _by_pack_size(rows):
+                for group in _by_pack_size(rows, _pack_limit(kind)):
                     number = self._start_pack(kind)
                     fresh.append(number)
                     placed = self.add_many(kind, payload(group),
@@ -813,9 +967,12 @@ class PackStore:
                         fresh.remove(number)
                     moved += placed
                 self._verify_moved(kind, fresh, numbers, unreadable=unreadable)
-            except (PackError, OSError):
+            except BaseException as exc:
                 for number in fresh:
-                    self._discard_empty_pack(kind, number)
+                    try:
+                        self._discard_empty_pack(kind, number)
+                    except (OSError, sqlite3.Error) as cleanup:
+                        exc.add_note(str(cleanup))
                 raise
         else:
             # Переносить нечего: либо контейнеры пусты, либо это повторная
@@ -834,11 +991,8 @@ class PackStore:
                 f"WHERE kind = ? AND number IN ({marks})", (kind, *numbers))
             self._conn.commit()
 
-        with self._lock:
-            for number in numbers:
-                handle = self._handles.pop((kind, number), None)
-                if handle is not None:
-                    handle.close()
+        for number in numbers:
+            self._forget_handle((kind, number))
 
         freed = 0
         tailed = 0
@@ -894,19 +1048,18 @@ class PackStore:
             (kind, number)).fetchone()
         if row is None or int(row["objects"]):
             return
-        with self._lock:
-            handle = self._handles.pop((kind, number), None)
-            if handle is not None:
-                handle.close()
+        self._forget_handle((kind, number))
+        try:
+            os.remove(paths.extended(str(self.pack_path(kind, number))))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return
         with self._writes:
             self._conn.execute(
                 "DELETE FROM pack_files WHERE kind = ? AND number = ?",
                 (kind, number))
             self._conn.commit()
-        try:
-            os.remove(paths.extended(str(self.pack_path(kind, number))))
-        except OSError:
-            pass
 
     def _verify_moved(self, kind: str, fresh: list[int], numbers: list[int], *,
                       unreadable: list[str]) -> None:
@@ -1051,7 +1204,12 @@ class PackStore:
                         f"{item}/{row['key']}: указывает на пакет {number}, "
                         "которого в индексе нет")
                     continue
-                end = int(row["offset"]) + int(row["length"])
+                if not ranged_object(row["offset"], row["length"], MAX_OBJECT_BYTES):
+                    found["problems"].append(
+                        f"{item}/{row['key']}: недопустимый диапазон "
+                        f"{row['offset']}+{row['length']}")
+                    continue
+                end = row["offset"] + row["length"]
                 if number in sizes and end > sizes[number]:
                     found["problems"].append(
                         f"{item}/{row['key']}: диапазон {row['offset']}+"
@@ -1115,15 +1273,14 @@ class PackStore:
         Файл удаляется только после того, как его содержимое уже записано в
         контейнер и индекс это зафиксировал: обратный порядок при обрыве
         оставлял бы объект нигде. Порядок «в контейнере, но ещё и россыпью»
-        безвреден — чтение смотрит россыпь первой и находит то же самое.
+        безвреден, пока эта копия совпадает с опубликованным контейнером.
 
         Между чтением файла и записью его в контейнер проходит целая порция, и
         всё это время файл живёт своей жизнью: `cache.write` переписывает его
         новой вырезкой, `cache.remove` — удаляет. Поэтому перед упаковкой время
         изменения сверяется с тем, что было при чтении: иначе в контейнер уехали
         бы прежние байты, а источник был бы удалён — то есть подмена содержимого
-        ключа на устаревшее (FINDINGS, 2026-08-30). Это же условие закрывает
-        окно между снятием надгробия и записью нового файла в `cache.write`.
+        ключа на устаревшее (FINDINGS, 2026-08-30).
         """
         if self.read_only:
             raise PackError("хранилище открыто только на чтение")
@@ -1182,10 +1339,8 @@ class PackStore:
                 # на шаре бессрочно, удваивая объём кэша, ради экономии которого
                 # контейнеры и заведены (FINDINGS, 2026-09-20).
                 #
-                # Удаляется только побайтово совпавшая копия: чтение смотрит
-                # россыпь первой, и разошедшийся файл — это действующее
-                # содержимое ключа, а не мусор. Сведение расхождения — работа
-                # компактификации, а не уборки.
+                # Удаляется только побайтово совпавшая копия: расходящийся
+                # файл может быть результатом аварийной публикации.
                 if delete and self._matches_packed(kind, key, path):
                     try:
                         os.remove(paths.extended(str(path)))
@@ -1200,8 +1355,7 @@ class PackStore:
             except OSError:
                 skipped += 1
                 continue
-            buried_at = self.tombstone_at(kind, key)
-            if buried_at is not None and not _newer_than(seen_ns, buried_at):
+            if self.buried(kind, key):
                 # Файл, который человек велел удалить, а удаление не довелось до
                 # конца: упаковать его — значит вернуть биометрию в кэш. Здесь и
                 # единственное место, где такой остаток вообще виден, поэтому
@@ -1212,13 +1366,6 @@ class PackStore:
                     pass
                 skipped += 1
                 continue
-            if buried_at is not None:
-                # Файл новее надгробия — значит, по ключу уже опубликован новый
-                # объект, а `untomb` ещё не успел (он идёт после `os.replace`).
-                # Сравнение строгое и без запаса: часы шары и часы этой машины
-                # могут разойтись, и ошибиться безопаснее в сторону удаления —
-                # производное пересчитывается, биометрия на диске не исчезает.
-                self.untomb(kind, key)
             try:
                 data = path.read_bytes()
             except OSError:
@@ -1238,13 +1385,15 @@ class PackStore:
 
     def release_handles(self) -> None:
         with self._lock:
-            for handle in self._handles.values():
-                try:
-                    handle.close()
-                except OSError:
-                    pass
+            if self._handle_timer is not None:
+                self._handle_timer.cancel()
+                self._handle_timer = None
+            for reader in self._handles.values():
+                os.close(reader.descriptor)
             self._handles.clear()
 
     def close(self) -> None:
         self.release_handles()
+        with self._read_lock:
+            self._read_conn.close()
         self._conn.close()

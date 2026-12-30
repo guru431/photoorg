@@ -1,5 +1,7 @@
 {% extends "base.html" %}
 {% import "_grid.html" as ui %}
+{% import "_geo_picker.html" as picker %}
+{% block head %}{{ picker.head(root) }}{% endblock %}
 {% block main %}
 <h2>{{ place.name }}</h2>
 {% set geocoded = [place.city, place.region, place.country] | select | join(", ") %}
@@ -27,8 +29,8 @@
 <form method="post" action="{{ prefix }}/place/radius">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="id" value="{{ place.id }}">
-  <input type="text" name="radius" value="{{ "%.0f" | format(place.radius_m) }}"
-         required style="min-width:110px">
+  {{ picker.fields(prefix, root, csrf, picker_tiles, "%.0f" | format(place.radius_m),
+                   (place.center_lat, place.center_lon), fixed=true) }}
   <button>Изменить радиус</button>
 </form>
 <form method="post" action="{{ prefix }}/place/merge">
@@ -46,5 +48,6 @@
   <button>Разделить</button>
 </form>
 
-{{ ui.grid(items, prefix, empty="В этом месте нет фотографий") }}
+{{ ui.grid(items, prefix, empty="В этом месте нет фотографий", photo_context="place:" ~ place.id) }}
 {% endblock %}
+{% block scripts %}{{ picker.scripts(root) }}{% endblock %}

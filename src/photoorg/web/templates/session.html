@@ -75,6 +75,7 @@
     <details><summary>Отложить надолго</summary>
       <form method="post" action="{{ prefix }}/face/defer">
         <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="origin" value="{{ prefix }}/session?kind=faces&amp;done={{ done }}">
         <input type="hidden" name="face" value="{{ row.face_id }}|{{ row | face_snapshot }}">
         <input name="reason" maxlength="1000" placeholder="причина" aria-label="Причина отсрочки">
         <label>Вернуть в очередь (UTC) <input type="date" name="until"></label>

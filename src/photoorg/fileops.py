@@ -40,7 +40,7 @@ class FileOpError(Exception):
 @contextlib.contextmanager
 def publishing(target, *, encoding: str | None = None,
                newline: str | None = None, binary: bool = False,
-               before_replace=None, publish=None):
+               before_replace=None, publish=None, durable: bool = False):
     """Пишет файл через **уникального** временного соседа и публикует заменой.
 
     Прежде каждый выпуск строил имя предсказуемо — `<цель>.tmp` — и открывал его
@@ -64,6 +64,12 @@ def publishing(target, *, encoding: str | None = None,
     выбирает конечное имя и сохраняет существующие файлы.
     """
     target = Path(target)
+    parents_to_sync = []
+    if durable:
+        parent = target.parent
+        while parent != parent.parent and not parent.exists():
+            parents_to_sync.append(parent.parent)
+            parent = parent.parent
     target.parent.mkdir(parents=True, exist_ok=True)
     handle_id, temporary = tempfile.mkstemp(
         dir=paths.extended(str(target.parent)),
@@ -71,35 +77,66 @@ def publishing(target, *, encoding: str | None = None,
     try:
         handle = open(handle_id, "wb" if binary else "w", encoding=encoding,
                       newline=newline)
-    except BaseException:
+    except BaseException as exc:
         os.close(handle_id)
-        _discard(temporary)
+        _discard(temporary, exc)
         raise
     try:
         with handle:
             yield handle
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         if before_replace is not None:
             before_replace(temporary)
         if publish is None:
             os.replace(temporary, paths.extended(str(target)))
         else:
             publish(temporary)
-    except BaseException:
-        _discard(temporary)
+        if durable:
+            sync_directory(target.parent)
+            for parent in parents_to_sync:
+                sync_directory(parent)
+    except BaseException as exc:
+        _discard(temporary, exc)
         raise
 
 
+def spreadsheet_text(value: str) -> str:
+    """Keep operator-supplied CSV text inert when opened in a spreadsheet."""
+    first = value.lstrip()
+    if value.startswith(("\t", "\r", "\n")) or first.startswith(("=", "+", "-", "@",
+                                                                     "＝", "＋", "－", "＠")):
+        return "'" + value
+    return value
+
+
 def publish_text(target, text: str, *, encoding: str = "utf-8",
-                 newline: str = "\n") -> Path:
+                 newline: str = "\n", durable: bool = False) -> Path:
     """Тот же протокол для готовой строки: короче, чем контекст на две строки."""
-    with publishing(target, encoding=encoding, newline=newline) as handle:
+    with publishing(target, encoding=encoding, newline=newline, durable=durable) as handle:
         handle.write(text)
     return Path(target)
 
 
-def _discard(path: str) -> None:
-    with contextlib.suppress(OSError):
+def sync_directory(path: str | os.PathLike[str]) -> None:
+    """Подтвердить изменение каталога после публикации, где ОС это допускает."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _discard(path: str, original: BaseException) -> None:
+    try:
         os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as cleanup:
+        original.add_note(f"Не удалось убрать временный файл {path}: {cleanup}")
 
 
 def sha256_of(path: str) -> tuple[str, int]:

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block main %}
+<h2>{{ title }}</h2>
+<p><a href="{{ prefix }}/story/{{ story.id }}">К истории «{{ story.title }}»</a></p>
+{% for section in items | groupby("priority") %}
+<h3>{{ ["Кадры той же серии", "Сняты в пределах 15 минут", "Остальные кадры области"][section.grouper] }}</h3>
+<div class="grid">
+  {% for item in section.list %}
+  <div class="cell">
+    <a href="{{ prefix }}/media/{{ item.id }}">
+      {% if item.cache_key %}
+      <img src="{{ prefix }}/thumb/{{ item.id }}" alt="" loading="lazy">
+      {% else %}
+      <div class="empty">Миниатюры нет</div>
+      {% endif %}
+      <span>{{ item.rel_path }}</span>
+    </a>
+    <form method="post" action="{{ prefix }}/story/{{ story.id }}/replace">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="position" value="{{ current.position }}">
+      <input type="hidden" name="expected" value="{{ current.media_id }}">
+      <input type="hidden" name="media" value="{{ item.id }}">
+      <button>Выбрать</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<p>На этой странице нет вариантов замены.</p>
+{% endfor %}
+<nav aria-label="Страницы вариантов">
+  {% set url = prefix ~ "/story/" ~ story.id ~ "/pick/" ~ current.position %}
+  {% if offset %}<a href="{{ url }}?offset={{ [offset - limit, 0] | max }}">← Назад</a>{% endif %}
+  {% if has_next %}<a href="{{ url }}?offset={{ offset + limit }}">Далее →</a>{% endif %}
+</nav>
+{% endblock %}

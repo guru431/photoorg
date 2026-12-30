@@ -69,11 +69,12 @@ def test_tcp_mode_still_compares_the_port():
 
 
 def test_origin_behind_proxy():
-    assert security.origin_allowed("http://192.0.2.10", None,
-                                   ("192.0.2.10",)) is True
-    assert security.origin_allowed("http://evil.example", None,
-                                   ("192.0.2.10",)) is False
-    assert security.origin_allowed("null", None, ("192.0.2.10",)) is False
+    names = ("192.0.2.10",)
+    assert security.origin_allowed("https://192.0.2.10", None, names,
+                                   host="192.0.2.10:443")
+    for origin in ("http://192.0.2.10", "https://192.0.2.10:8443",
+                   "https://127.0.0.1", "null"):
+        assert not security.origin_allowed(origin, None, names, host="192.0.2.10")
 
 
 # --- область действия cookie --------------------------------------------------
@@ -85,6 +86,8 @@ def test_origin_behind_proxy():
 def test_cookie_is_limited_to_the_mount_prefix():
     session = security.Session("x" * 43)
     assert "Path=/photos/;" in session.cookie_header("/photos")
+    assert "; Secure" in session.cookie_header("/photos", secure=True)
+    assert "; Secure" not in session.cookie_header("/photos")
 
 
 def test_cookie_without_a_prefix_stays_at_the_root():
@@ -95,4 +98,39 @@ def test_cookie_without_a_prefix_stays_at_the_root():
 def test_cookie_prefix_is_normalized():
     """`root_path` записывают и со слэшем, и без — область одна и та же."""
     session = security.Session("x" * 43)
-    assert session.cookie_header("/photos/") == session.cookie_header("/photos")
+    identifier = session.issue()
+    assert (session.cookie_header("/photos/", identifier=identifier)
+            == session.cookie_header("/photos", identifier=identifier))
+
+
+def test_proxy_login_and_logout_use_https_and_the_same_host(config):
+    import asyncio
+
+    import httpx
+
+    from photoorg import workspace
+    from photoorg.web.app import create_app
+    from photoorg.web.deps import build
+
+    token = "x" * 43
+    app = build(workspace.of_config(config), port=None, token=token,
+                allowed_hosts=("photos.example",))
+    async def verify():
+        transport = httpx.ASGITransport(app=create_app(app))
+        async with httpx.AsyncClient(transport=transport, base_url="https://photos.example",
+                                     follow_redirects=False) as client:
+            path = "/"
+            origin = {"Origin": "https://photos.example"}
+            result = await client.post(path, headers=origin, data={"token": token})
+            assert result.status_code == 303
+            assert "; Secure" in result.headers["set-cookie"]
+            rejected = await client.post("/logout", headers={"Origin": "http://photos.example"},
+                                         data={"csrf": app.session.csrf})
+            assert rejected.status_code == 403
+            result = await client.post("/logout", headers=origin, data={"csrf": app.session.csrf})
+            assert result.status_code == 303
+            assert "Max-Age=0" in result.headers["set-cookie"]
+    try:
+        asyncio.run(verify())
+    finally:
+        app.close()

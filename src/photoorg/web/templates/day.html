@@ -9,5 +9,5 @@
 {% endif %}
 {{ ui.sort_switch(prefix ~ "/day/" ~ day, sort, sort_choices) }}
 {{ ui.grid(items, prefix, empty="В этот день снимков нет",
-           show_score=(sort == "blur")) }}
+           show_score=(sort == "blur"), photo_context="day:" ~ day) }}
 {% endblock %}

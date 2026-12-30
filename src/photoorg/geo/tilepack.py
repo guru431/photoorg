@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import db, paths
+from .tiles import MAX_TILE_BYTES, PNG_MAGIC
 
 #: Сколько байт контейнера участвует в отпечатке. Читать целиком нельзя — это
 #: гигабайты по сети при каждом запуске; первый мегабайт вместе с размером
@@ -63,10 +64,13 @@ class PackInfo:
 
 def fingerprint(container: Path) -> str:
     """Отпечаток контейнера: размер плюс SHA-256 его начала."""
-    size = os.path.getsize(container)
-    digest = hashlib.sha256()
     with open(container, "rb") as handle:
-        digest.update(handle.read(FINGERPRINT_BYTES))
+        return _fingerprint(handle)
+
+
+def _fingerprint(handle) -> str:
+    size = os.fstat(handle.fileno()).st_size
+    digest = hashlib.sha256(handle.read(FINGERPRINT_BYTES))
     return f"{size}:{digest.hexdigest()}"
 
 
@@ -267,11 +271,15 @@ def build(cache_root: Path, container: Path, index: Path, *,
     with open(partial, "xb") as out:
         for number, (z, x, y, path) in enumerate(found, start=1):
             try:
-                data = path.read_bytes()
+                with path.open("rb") as tile:
+                    data = tile.read(MAX_TILE_BYTES + 1)
             except OSError:
                 # Пропуск фиксируется, а не проглатывается: при пересборке он
                 # означает, что новый пакет беднее прежнего, а `os.replace`
                 # заменяет прежний целиком.
+                unreadable.append(path)
+                continue
+            if len(data) > MAX_TILE_BYTES or not data.startswith(PNG_MAGIC):
                 unreadable.append(path)
                 continue
             out.write(data)
@@ -400,15 +408,29 @@ class Pack:
         target = paths.extended(str(self.container))
         if not os.path.isfile(target):
             raise PackError(f"контейнера пакета нет: {self.container}")
-        actual = fingerprint(Path(target))
-        if meta.get("fingerprint") != actual:
-            raise PackError(
-                f"индекс {self.index} собран для другого контейнера: в нём "
-                f"{meta.get('fingerprint')}, у файла {actual}. Пересоберите "
-                "пакет — частично правильный индекс означает чужие картинки "
-                "под правильными координатами.")
         self._lock = threading.Lock()
-        self._handle = open(target, "rb")  # noqa: SIM115 — закрывается в close()
+        self._closed = False
+        self._expected = meta.get("fingerprint")
+        self._handle = self._reopen(target)
+        size = os.fstat(self._handle.fileno()).st_size
+        if any(not isinstance(offset, int) or not isinstance(length, int)
+               or offset < 0 or not 0 < length <= MAX_TILE_BYTES
+               or offset + length > size for offset, length in self._tiles.values()):
+            self.close()
+            raise PackError("индекс пакета содержит недопустимый диапазон тайла")
+
+    def _reopen(self, target: str):
+        handle = open(target, "rb")
+        try:
+            actual = _fingerprint(handle)
+            if self._expected != actual:
+                raise PackError(
+                    f"индекс {self.index} собран для другого контейнера: в нём "
+                    f"{self._expected}, у файла {actual}. Пересоберите пакет.")
+            return handle
+        except BaseException:
+            handle.close()
+            raise
 
     def __len__(self) -> int:
         return len(self._tiles)
@@ -422,19 +444,32 @@ class Pack:
         if entry is None:
             return None
         offset, length = entry
-        try:
-            with self._lock:
-                self._handle.seek(offset)
-                data = self._handle.read(length)
-        except (OSError, ValueError):
+        with self._lock:
+            if self._closed:
+                return None
+            for _ in range(2):
+                try:
+                    if self._handle is None:
+                        self._handle = self._reopen(paths.extended(str(self.container)))
+                    self._handle.seek(offset)
+                    data = self._handle.read(length)
+                    if len(data) == length and data.startswith(PNG_MAGIC):
+                        return data
+                    return None
+                except (OSError, ValueError, PackError):
+                    self._reset_handle()
             return None
-        return data if len(data) == length else None
+
+    def _reset_handle(self) -> None:
+        if self._handle is not None:
+            with contextlib.suppress(OSError):
+                self._handle.close()
+            self._handle = None
 
     def close(self) -> None:
-        try:
-            self._handle.close()
-        except OSError:
-            pass
+        with self._lock:
+            self._closed = True
+            self._reset_handle()
 
 
 def open_pack(map_config, index: Path) -> Pack | None:

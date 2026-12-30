@@ -614,16 +614,17 @@ def publish_crops(conn, crops_root, staged: list[tuple[int, str, bytes]], *,
     attached = 0
     repaired_media: set[int] = set()
     condition = None if keep_crops else NOT_CONFIRMED
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        confirmed = set()
-        if not keep_crops:
-            marks = ",".join("?" * len(staged))
-            confirmed = {int(row["face_id"]) for row in conn.execute(
-                f"SELECT face_id FROM face_assignments WHERE status = 'confirmed' "
-                f"AND face_id IN ({marks})", [item[0] for item in staged])}
-        for face_id, key, data in staged:
-            if face_id in confirmed:
+    for face_id, key, data in staged:
+        # Запись и появление ссылки согласованы со сводом и подтверждением.
+        # Один медленный SMB-запрос не держит транзакцию на весь пакет.
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            if conn.execute(
+                    "SELECT 1 FROM face_detections WHERE id = ? AND crop_key IS NULL"
+                    + (f" AND {condition}" if condition else ""), (face_id,)).fetchone() is None:
+                if conn.execute("SELECT 1 FROM face_detections WHERE crop_key = ?",
+                                (key,)).fetchone() is not None:
+                    continue
                 cache.enqueue_deletion(conn, cache.KIND_FACE_CROPS, key, reason="confirm")
                 continue
             try:
@@ -643,12 +644,9 @@ def publish_crops(conn, crops_root, staged: list[tuple[int, str, bytes]], *,
             if media_id is not None:
                 attached += 1
                 repaired_media.add(media_id)
-        if repaired_media:
+    if repaired_media:
+        with conn:
             _resolve_crop_errors(conn, repaired_media, condition)
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
     counters.crops += attached
     return attached
 

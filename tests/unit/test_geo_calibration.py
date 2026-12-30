@@ -98,7 +98,7 @@ def test_a_day_outside_every_segment_has_no_shift():
 
 
 def test_the_shift_is_printed_as_hours_not_seconds():
-    from photoorg.cli import _hms                                # noqa: PLC0415
+    from photoorg.cli_geo import _hms  # noqa: PLC0415
 
     assert _hms(3 * HOUR) == "+3:00:00"
     assert _hms(-2 * HOUR - 90) == "-2:01:30"

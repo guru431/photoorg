@@ -270,9 +270,21 @@ class ThumbnailBuilder:
 
     def _store_block(self, run_id: int, results) -> None:
         conn = self.conn
+        prepared = []
+        for outcome in results:
+            if isinstance(outcome, Rendered) and outcome.payload is not None:
+                # Публикация одного кадра согласована со сводом удалений.
+                # Между кадрами SQLite свободна на запись.
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    with conn:
+                        outcome = self._publish(conn, outcome)
+                except OSError as exc:
+                    outcome = (outcome.media_id, outcome.rel_path, exc)
+            prepared.append(outcome)
         conn.execute("BEGIN IMMEDIATE")
         try:
-            for outcome in results:
+            for outcome in prepared:
                 if isinstance(outcome, Rendered):
                     try:
                         self._store_one(conn, run_id, outcome)
@@ -300,8 +312,6 @@ class ThumbnailBuilder:
             raise
 
     def _store_one(self, conn, run_id: int, item: Rendered) -> None:
-        if item.payload is not None:
-            item = self._publish(conn, item)
         conn.execute(
             "INSERT INTO media_derivatives (media_id, analysis_run_id, "
             "pipeline_version, cache_key, thumbnail_bytes, preview_bytes, "
@@ -353,8 +363,7 @@ class ThumbnailBuilder:
             self.counters.deferred += 1
 
     def _publish(self, conn, item: Rendered) -> Rendered:
-        # Дисковая публикация и отмена задачи свода защищены той же
-        # транзакцией, что и ссылка на новую версию.
+        # Дисковая публикация и отмена существующей задачи свода согласованы.
         key = item.cache_key
         thumbnail_bytes = cache.write(self.thumbnails, key, item.payload.thumbnail)
         cache.cancel_deletion(conn, cache.KIND_THUMBNAILS, key)
@@ -369,8 +378,9 @@ class ThumbnailBuilder:
                 cache.cancel_deletion(conn, cache.KIND_PREVIEWS,
                                       cache.preview_deletion_key(self.previews, key))
                 return replace(item, preview_state=PREVIEW_DONE,
-                               thumbnail_bytes=thumbnail_bytes, preview_bytes=preview_bytes)
-        return replace(item, thumbnail_bytes=thumbnail_bytes)
+                               thumbnail_bytes=thumbnail_bytes, preview_bytes=preview_bytes,
+                               payload=None)
+        return replace(item, thumbnail_bytes=thumbnail_bytes, payload=None)
 
     # -- основной проход -----------------------------------------------------
 

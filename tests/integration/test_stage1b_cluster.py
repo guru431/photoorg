@@ -769,10 +769,8 @@ def probe_client(config, conn, clustered, jpeg_factory, tmp_path):
     for server in serve(config):
         session = Client(server)
         session.login()
-        # Конвейер кешируется по архиву, а не один на процесс: у каждого архива
-        # свой `[storage].models`, и единственный экземпляр достался бы тому,
-        # чью страницу открыли первой.
-        server.app._pipelines[server.app.default_id] = _FakePipeline()
+        # Архивы с одним каталогом моделей разделяют конвейер.
+        server.app._pipelines[config.storage.models.resolve()] = _FakePipeline()
         yield session
 
 

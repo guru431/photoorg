@@ -37,6 +37,9 @@ class Archive:
     #: Временный архив произвольной папки. Показывается иначе: его индекс живёт
     #: до `scratch close`, и принимать его за постоянный человек не должен.
     scratch: bool = False
+    _summaries: dict = field(default_factory=dict, repr=False, compare=False)
+    _summary_lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
+                                          compare=False)
 
     @property
     def thumbnails(self) -> Path:
@@ -65,6 +68,23 @@ class Archive:
     def writable(self) -> sqlite3.Connection:
         return db.connect(self.config.storage.database)
 
+    def summary(self, conn: sqlite3.Connection, query, *inputs: str):
+        """Агрегат текущего снимка, общий для запросов этого архива."""
+        identity = self.config.storage.database.stat()
+        markers = ",".join("?" * len(inputs))
+        revisions = tuple(row[0] for row in conn.execute(
+            f"SELECT revision FROM dependency_input_revisions WHERE input IN ({markers}) "
+            "ORDER BY input", inputs))
+        key = (identity.st_dev, identity.st_ino, revisions)
+        with self._summary_lock:
+            previous = self._summaries.get(query)
+        if previous is not None and previous[0] == key:
+            return previous[1]
+        result = query(conn)
+        with self._summary_lock:
+            self._summaries[query] = key, result
+        return result
+
 
 @dataclass
 class Application:
@@ -83,6 +103,8 @@ class Application:
     #: (секунды) останавливала подложку карты и `close` всех архивов; свой
     #: замок по-прежнему не даёт двум запросам загрузить модели дважды.
     models_lock: threading.Lock = field(default_factory=threading.Lock)
+    face_search_slot: threading.BoundedSemaphore = field(
+        default_factory=lambda: threading.BoundedSemaphore(2))
 
     @property
     def default_id(self) -> str:
@@ -105,7 +127,7 @@ class Application:
     #: контейнер подложки — открытый дескриптор файла на сетевой шаре: держать
     #: их один запрос значило бы платить эту цену за каждый поиск и за каждую
     #: картинку карты.
-    _pipelines: dict[str, object] = field(default_factory=dict)
+    _pipelines: dict[Path, object] = field(default_factory=dict)
     _packs: dict[str, object] = field(default_factory=dict)
     _pack_problems: dict[str, str] = field(default_factory=dict)
 
@@ -113,13 +135,14 @@ class Application:
         return self.archives.get(archive_id)
 
     def pipeline(self, archive: Archive):
-        """Модели лиц этого архива, загруженные один раз."""
+        """Архивы с одним каталогом моделей используют одни ONNX-сессии."""
         with self.models_lock:
-            if archive.id not in self._pipelines:
+            models = archive.config.storage.models.resolve()
+            if models not in self._pipelines:
                 from ..faces.pipeline import Pipeline  # noqa: PLC0415 — тянет ONNX
 
-                self._pipelines[archive.id] = Pipeline(archive.config.storage.models)
-            return self._pipelines[archive.id]
+                self._pipelines[models] = Pipeline(models)
+            return self._pipelines[models]
 
     def map_pack(self, item: "Archive"):
         """Пакет подложки этого архива или `None`. Непригодный — не отказ страницы.
@@ -165,22 +188,31 @@ class Application:
         finally:
             if handle is not None:
                 handle.close()
-        directory.connect(self.workspace.directory).close()
         # Контейнеры кэша — только на чтение: писать в них имеет право процесс,
         # держащий `catalog.lock`, а веб им не владеет. Подключаются **все**
         # архивы: пока подключался только тот, что по умолчанию, упакованные
         # миниатюры и вырезки остальных отдавались как 404.
         from ..media import packstore  # noqa: PLC0415
 
-        for archive in self.archives.values():
-            if not archive.exists:
-                continue
-            packstore.attach(archive.config)
-            conn = archive.writable()
-            try:
-                search.ensure(conn)
-            finally:
-                conn.close()
+        handle = directory.connect(self.workspace.directory)
+        try:
+            for archive in self.archives.values():
+                if not archive.exists:
+                    continue
+                packstore.attach(archive.config)
+                conn = archive.writable()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    directory.project(handle, conn)
+                    conn.commit()
+                    search.ensure(conn)
+                except sqlite3.OperationalError as exc:
+                    if not db.is_busy(exc):
+                        raise
+                finally:
+                    conn.close()
+        finally:
+            handle.close()
 
     def close(self) -> None:
         """Закрывает всё, что держит открытые дескрипторы.
@@ -206,6 +238,7 @@ class Application:
             if isinstance(store, packstore.PackStore):
                 store.close()
         cache_mod.set_store(None)
+        self.session.close()
 
 
 def build(workspace: Workspace, *, port: int | None, token: str | None = None,
@@ -222,6 +255,7 @@ def build(workspace: Workspace, *, port: int | None, token: str | None = None,
         else (host.lower(),)
     # За прокси привязки нет вовсе, и список приходит из конфигурации.
     return Application(workspace=workspace, archives=archives,
-                       session=security.Session(token, password_hash=password_hash),
+                       session=security.Session(token, password_hash=password_hash,
+                                                store=workspace.sessions),
                        port=port,
                        bound=bound or allowed_hosts)

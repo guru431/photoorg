@@ -9,6 +9,19 @@ import pytest
 
 from photoorg import _paths_posix as paths
 
+
+def test_mount_of_reports_the_visible_layer_at_the_same_path(tmp_path):
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "1 0 0:7 / /mnt/Photo\\040Share rw - autofs systemd-1 rw\n"
+        "2 1 0:8 / /mnt/Photo\\040Share rw - cifs //server/share rw\n",
+        encoding="utf-8")
+    mounted = paths.mount_of("/mnt/Photo Share/Archive", str(mountinfo))
+    assert mounted == {"point": "/mnt/Photo Share", "device": "//server/share",
+                       "filesystem": "cifs"}
+    assert not paths.same_source({"label": "systemd-1"},
+                                 {"label": "systemd-1", "filesystem": "autofs"})
+
 ARCHIVE = "/mnt/fileserver/Public/PhotoArchive"
 
 

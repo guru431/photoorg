@@ -40,7 +40,7 @@ import os
 import re
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote, urlparse
 from xml.etree import ElementTree
 
@@ -151,8 +151,11 @@ def iso_to_epoch(text: str) -> int | None:
 def epoch_to_iso(value: int | None) -> str | None:
     if value is None:
         return None
-    return datetime.fromtimestamp(int(value), tz=timezone.utc).isoformat(
-        timespec="seconds").replace("+00:00", "Z")
+    try:
+        moment = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=int(value))
+    except OverflowError:
+        return None
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def gps_stamp_to_epoch(stamp, clock) -> int | None:
@@ -337,28 +340,20 @@ def walk_photos(roots, extensions: tuple[str, ...], *,
     `.stversions`, `.sync` и файлов-конфликтов в трек попадали бы исторические
     JPEG, то есть координаты, которые владелец уже удалил.
     """
-    from fnmatch import fnmatch  # noqa: PLC0415
-
-    from .. import paths  # noqa: PLC0415
+    from ..scanner.walk import STATE_FILE, Walker  # noqa: PLC0415
 
     wanted = {item.lower() for item in extensions}
-    skip_dirs = {name.lower() for name in exclude_dirs}
-    globs = tuple(exclude_globs)
     found: list[str] = []
     for root in roots:
-        base = paths.extended(root)
-        if not os.path.isdir(base):
+        walker = Walker(root, exclude_dirs=exclude_dirs, exclude_globs=exclude_globs)
+        if not os.path.isdir(walker.root_extended):
             raise TrackError(f"каталог-донор недоступен: {root}")
-        for directory, subdirs, files in os.walk(base):
-            # Обрезка на уровне os.walk: исключённый каталог не обходится вовсе,
-            # а не отфильтровывается пофайльно после обхода.
-            subdirs[:] = [name for name in subdirs if name.lower() not in skip_dirs]
-            for name in files:
-                if os.path.splitext(name)[1].lower() not in wanted:
-                    continue
-                if any(fnmatch(name, pattern) for pattern in globs):
-                    continue
-                found.append(paths.strip_extended(os.path.join(directory, name)))
+        for entry in walker:
+            if entry.kind == STATE_FILE and os.path.splitext(entry.rel_path)[1].lower() in wanted:
+                found.append(walker.plain(entry.rel_path))
+        if walker.stats.access_errors:
+            item, error = walker.stats.access_errors[0]
+            raise TrackError(f"не удалось прочитать каталог-донор {root}, {item}: {error}")
     found.sort()
     return found
 
@@ -576,11 +571,19 @@ def store(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
     `track_points`, уже в настоящем UTC, и ни один следующий этап о дефекте
     импорта знать не обязан.
     """
-    from ..db import utcnow  # noqa: PLC0415
+    try:
+        result = stage_points(conn, spec, stream, normalizer)
+        return replace_staged(conn, result)
+    finally:
+        discard_staged(conn)
 
-    source_id = upsert_source(conn, spec)
-    result = SourceResult(spec=spec, source_id=source_id)
-    _drop_points(conn, source_id)
+
+def stage_points(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
+    """Готовит временную таблицу на отдельном SQLite-хранилище temp."""
+    conn.execute(
+        "CREATE TEMP TABLE incoming_track_points (ts_utc INTEGER, latitude REAL, "
+        "longitude REAL, altitude REAL, accuracy_m REAL, speed_kph REAL)")
+    result = SourceResult(spec=spec, source_id=0)
     digest = hashlib.sha256()
     buffer: list[tuple] = []
 
@@ -588,10 +591,7 @@ def store(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
         if not buffer:
             return
         conn.executemany(
-            "INSERT INTO track_points (track_source_id, ts_utc, latitude, longitude, "
-            "altitude, accuracy_m, speed_kph) VALUES (?,?,?,?,?,?,?) "
-            "ON CONFLICT(track_source_id, ts_utc, latitude, longitude) DO NOTHING",
-            buffer)
+            "INSERT INTO temp.incoming_track_points VALUES (?,?,?,?,?,?)", buffer)
         buffer.clear()
 
     for raw in stream:
@@ -622,7 +622,7 @@ def store(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
         result.last_ts = moment if result.last_ts is None else max(result.last_ts,
                                                                    moment)
         result.accepted += 1
-        buffer.append((source_id, moment, round(point.latitude, 7),
+        buffer.append((moment, round(point.latitude, 7),
                        round(point.longitude, 7), point.altitude, point.accuracy_m,
                        point.speed_kph))
         if len(buffer) >= BATCH:
@@ -632,6 +632,22 @@ def store(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
     # Отдельная зачистка по `valid_from` больше не нужна: точки источника
     # заменяются целиком, а граница применяется к каждой прочитанной точке выше.
     result.digest = digest.hexdigest()
+    return result
+
+
+def replace_staged(conn, result: SourceResult) -> SourceResult:
+    """Заменяет все точки источника уже проверенным набором."""
+    from ..db import utcnow  # noqa: PLC0415
+
+    source_id = upsert_source(conn, result.spec)
+    result.source_id = source_id
+    _drop_points(conn, source_id)
+    conn.execute(
+        "INSERT INTO track_points (track_source_id, ts_utc, latitude, longitude, "
+        "altitude, accuracy_m, speed_kph) SELECT ?, ts_utc, latitude, longitude, "
+        "altitude, accuracy_m, speed_kph FROM temp.incoming_track_points WHERE true "
+        "ON CONFLICT(track_source_id, ts_utc, latitude, longitude) DO NOTHING",
+        (source_id,))
     stored = conn.execute("SELECT COUNT(*) AS n, MIN(ts_utc) AS first, "
                           "MAX(ts_utc) AS last FROM track_points "
                           "WHERE track_source_id = ?", (source_id,)).fetchone()
@@ -645,6 +661,10 @@ def store(conn, spec: SourceSpec, stream, normalizer) -> SourceResult:
          json.dumps(result.rejected, ensure_ascii=False), result.digest, now, now,
          source_id))
     return result
+
+
+def discard_staged(conn) -> None:
+    conn.execute("DROP TABLE IF EXISTS temp.incoming_track_points")
 
 
 def mark_failed(conn, code: str, reason: str) -> None:
@@ -672,6 +692,39 @@ def stale_sources(conn) -> list[dict]:
     return [dict(row) for row in conn.execute(
         "SELECT code, points, last_success_at, last_error FROM track_sources "
         "WHERE active = 1 AND last_error IS NOT NULL ORDER BY code")]
+
+
+def mark_outliers(conn) -> int:
+    """Помечает быстрый уход и возврат внутри короткого участка одного трека."""
+    window = deque(maxlen=3)
+    edits = []
+    count = 0
+    for row in conn.execute(
+            "SELECT p.id, p.track_source_id, p.ts_utc, p.latitude, p.longitude, p.outlier "
+            "FROM track_points p JOIN track_sources s ON s.id=p.track_source_id "
+            "WHERE s.active=1 ORDER BY p.track_source_id, p.ts_utc, p.id"):
+        window.append(row)
+        if len(window) < 3:
+            continue
+        before, middle, after = window
+        if before["track_source_id"] != after["track_source_id"]:
+            continue
+        inbound = middle["ts_utc"] - before["ts_utc"]
+        outbound = after["ts_utc"] - middle["ts_utc"]
+        flagged = False
+        if 0 < inbound <= 300 and 0 < outbound <= 300:
+            a = (before["latitude"], before["longitude"])
+            b = (middle["latitude"], middle["longitude"])
+            c = (after["latitude"], after["longitude"])
+            chord = haversine(*a, *c)
+            flagged = (chord < min(2_000, (inbound + outbound) * 150 / 3.6)
+                       and haversine(*a, *b) > inbound * 300 / 3.6
+                       and haversine(*b, *c) > outbound * 300 / 3.6)
+        count += flagged
+        if middle["outlier"] != flagged:
+            edits.append((int(flagged), middle["id"]))
+    conn.executemany("UPDATE track_points SET outlier=? WHERE id=?", edits)
+    return count
 
 
 def deduplicate(conn) -> int:
@@ -709,7 +762,7 @@ def deduplicate(conn) -> int:
     for row in conn.execute(
             "SELECT p.id, p.track_source_id, p.ts_utc, p.latitude, p.longitude "
             "FROM track_points p JOIN track_sources s ON s.id = p.track_source_id "
-            "WHERE s.active = 1 ORDER BY p.ts_utc, p.id"):
+            "WHERE s.active = 1 AND p.outlier=0 ORDER BY p.ts_utc, p.id"):
         while window and row["ts_utc"] - window[0][1] > DEDUP_SECONDS:
             window.popleft()
         rank = priorities.get(row["track_source_id"], 100)
@@ -776,7 +829,8 @@ class TrackIndex:
             "SELECT p.id, p.ts_utc, p.latitude, p.longitude, p.accuracy_m, "
             "p.track_source_id FROM track_points p "
             "JOIN track_sources s ON s.id = p.track_source_id "
-            "WHERE p.duplicate = 0 AND s.active = 1 AND p.ts_utc BETWEEN ? AND ? "
+            "WHERE p.duplicate = 0 AND p.outlier = 0 AND s.active = 1 "
+            "AND p.ts_utc BETWEEN ? AND ? "
             "ORDER BY p.ts_utc, p.id", (int(start), int(end))))
         return cls(rows)
 

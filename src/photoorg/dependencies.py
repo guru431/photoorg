@@ -69,6 +69,8 @@ INPUT_QUERIES: dict[str, str] = {
     "directory-prototypes": "SELECT person_id, prototype_id, vector, dim, model_sha256, "
                             "preprocessing_id, interval_start, interval_end, origin_archive "
                             "FROM directory_prototype_cache ORDER BY prototype_id",
+    "face-ages": "SELECT face_id, age FROM face_attributes WHERE age IS NOT NULL ORDER BY face_id",
+    "series-membership": "SELECT series_id, media_id FROM series_members ORDER BY series_id, media_id",
     # Решения человека о лицах — вход эталонов.
     "assignments": "SELECT media_id, geom_key, person_key, status, source, "
                    "validation_hold, face_id FROM face_assignments "
@@ -102,6 +104,8 @@ INPUT_TITLES = {
     "quality": "оценки резкости кадров",
     "people": "настройки людей",
     "directory-prototypes": "межархивные эталоны людей",
+    "face-ages": "оценки возраста по лицам",
+    "series-membership": "состав серий кадров",
 }
 
 
@@ -136,7 +140,7 @@ NODES: tuple[Node, ...] = (
          safe=False,
          note="подтверждённые съёмки не снимаются пересчётом: для этого есть "
               "photoorg geo revoke-stale, и это отдельное решение человека"),
-    Node("face-clusters", "кластеры лиц", ("faces-model",),
+    Node("face-clusters", "кластеры лиц", ("faces-model", "assignments", "series-membership"),
          "photoorg faces cluster --eps <из развёртки>",
          "SELECT COUNT(*) FROM face_clusters",
          note="кластеры производны целиком: пересчёт не отменяет подтверждений"),
@@ -144,7 +148,8 @@ NODES: tuple[Node, ...] = (
          "photoorg faces suggest", "SELECT COUNT(*) FROM person_prototypes",
          note="эталоны строятся из подтверждений, кроме отложенных для проверки"),
     Node("face-suggestions", "предложения имён",
-         ("faces-model", "prototypes", "thresholds", "people", "directory-prototypes", "assignments"),
+         ("faces-model", "prototypes", "thresholds", "people", "directory-prototypes", "assignments",
+          "dates", "face-ages"),
          "photoorg faces suggest", "SELECT COUNT(*) FROM face_suggestions",
          note="предложения — производные и пересобираются целиком"),
     Node("quality-faces", "резкость с уточнением по лицам", ("faces-model",),
@@ -171,13 +176,14 @@ ALWAYS_FRESH = {
 _CONTENT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _CONTENT_CACHE_LOCK = threading.Lock()
 _CONTENT_CACHE_LIMIT = 128
+_FINGERPRINT_LOCKS = tuple(threading.Lock() for _ in range(32))
 
 
-def _revision_key(conn, name: str) -> tuple | None:
+def _revision_key(conn, name: str, *, validate: bool = False) -> tuple | None:
     # Ревизия откатывается вместе с записью. Если кэшировать незакоммиченную
     # ревизию, другая транзакция после rollback сможет получить тот же номер
     # с другим содержимым и ошибочно взять чужой SHA.
-    if conn.in_transaction:
+    if conn.in_transaction and not validate:
         return None
     try:
         row = conn.execute("SELECT revision FROM dependency_input_revisions "
@@ -218,14 +224,34 @@ def input_fingerprint(conn, name: str, cache: dict[str, str] | None = None) -> s
     if cache is not None and name in cache:
         return cache[name]
     revision = _revision_key(conn, name)
-    if revision is not None:
+    if revision is None:
+        value = _hash_input(conn, name)
+    else:
+        with _FINGERPRINT_LOCKS[hash(revision) % len(_FINGERPRINT_LOCKS)]:
+            value = _cached_input(conn, name, revision)
+    if cache is not None:
+        cache[name] = value
+    return value
+
+
+def _cached_input(conn, name: str, revision: tuple) -> str:
+    with _CONTENT_CACHE_LOCK:
+        cached = _CONTENT_CACHE.get(revision)
+        if cached is not None and _revision_key(conn, name) == revision:
+            _CONTENT_CACHE.move_to_end(revision)
+            return cached
+    value = _hash_input(conn, name)
+    # Между запросом ревизии и чтением писатель мог закоммитить новую.
+    if _revision_key(conn, name) == revision:
         with _CONTENT_CACHE_LOCK:
-            value = _CONTENT_CACHE.get(revision)
-            if value is not None:
-                _CONTENT_CACHE.move_to_end(revision)
-                if cache is not None:
-                    cache[name] = value
-                return value
+            _CONTENT_CACHE[revision] = value
+            _CONTENT_CACHE.move_to_end(revision)
+            while len(_CONTENT_CACHE) > _CONTENT_CACHE_LIMIT:
+                _CONTENT_CACHE.popitem(last=False)
+    return value
+
+
+def _hash_input(conn, name: str) -> str:
     digest = hashlib.sha256()
     try:
         for row in conn.execute(INPUT_QUERIES[name]):
@@ -239,20 +265,8 @@ def input_fingerprint(conn, name: str, cache: dict[str, str] | None = None) -> s
     except sqlite3.OperationalError as exc:
         if "no such table" not in str(exc) and "no such column" not in str(exc):
             raise
-        value = "нет"
-    else:
-        value = digest.hexdigest()
-        # Писатель мог закоммитить новую ревизию во время полного SELECT.
-        # Такой результат годится для прочитанного снимка, но не для кэша.
-        if revision is not None and _revision_key(conn, name) == revision:
-            with _CONTENT_CACHE_LOCK:
-                _CONTENT_CACHE[revision] = value
-                _CONTENT_CACHE.move_to_end(revision)
-                while len(_CONTENT_CACHE) > _CONTENT_CACHE_LIMIT:
-                    _CONTENT_CACHE.popitem(last=False)
-    if cache is not None:
-        cache[name] = value
-    return value
+        return "нет"
+    return digest.hexdigest()
 
 
 def fingerprint(conn, node: Node, cache: dict[str, str] | None = None) -> str:
@@ -263,7 +277,28 @@ def fingerprint(conn, node: Node, cache: dict[str, str] | None = None) -> str:
     return digest.hexdigest()
 
 
-def stamp(conn, key: str, *, run_id: int | None = None) -> str | None:
+def prepare(conn, *keys: str, omit: tuple[str, ...] = ()) -> dict[str, tuple[tuple, str]]:
+    """Запоминает отпечатки входов до захвата блокировки записи каталога."""
+    prepared = {}
+    for key in keys:
+        for name in NODE_INDEX[key].inputs:
+            if name in omit or name in prepared:
+                continue
+            revision = _revision_key(conn, name)
+            if revision is not None:
+                value = input_fingerprint(conn, name)
+                prepared[name] = (revision, value)
+    return prepared
+
+
+def inputs_match(conn, prepared: dict[str, tuple[tuple, str]]) -> bool:
+    return all(_revision_key(conn, name, validate=True) == revision
+               for name, (revision, _) in prepared.items())
+
+
+def stamp(conn, key: str, *, run_id: int | None = None,
+          prepared: dict[str, tuple[tuple, str]] | None = None,
+          cache: dict[str, str] | None = None) -> str | None:
     """Отмечает, при каком состоянии входов посчитан результат.
 
     Вызывается там, где производное только что пересобрано. Без отметки узел
@@ -273,7 +308,16 @@ def stamp(conn, key: str, *, run_id: int | None = None) -> str | None:
     node = NODE_INDEX.get(key)
     if node is None or not _table_exists(conn, "artifact_state"):
         return None
-    value = fingerprint(conn, node)
+    if cache is None:
+        cache = {}
+    for name in node.inputs:
+        if prepared is not None and name in prepared:
+            revision, value = prepared[name]
+            if _revision_key(conn, name, validate=True) != revision:
+                conn.execute("DELETE FROM artifact_state WHERE artifact=?", (key,))
+                return None
+            cache[name] = value
+    value = fingerprint(conn, node, cache)
     conn.execute(
         "INSERT INTO artifact_state (artifact, dependency_hash, run_id, updated_at) "
         "VALUES (?,?,?,?) ON CONFLICT(artifact) DO UPDATE SET "

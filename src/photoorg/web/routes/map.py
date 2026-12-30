@@ -51,7 +51,7 @@ def _map_archive(request: Request):
     return item
 
 
-def _map_config(request: Request):
+def map_config(request: Request):
     return _map_archive(request).config.map
 
 

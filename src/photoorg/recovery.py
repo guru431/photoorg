@@ -126,7 +126,7 @@ def _digests(conn) -> dict[int, str]:
 
 
 def export(conn, path: Path, *, archive_id: str = "main",
-           prototypes: bool = False) -> Counters:
+           prototypes: bool = False, config=None) -> Counters:
     """Пишет пакет ручных решений. Ничего не меняет в базе.
 
     Формат — JSONL: одна запись на строку, первая строка заголовок, последняя
@@ -140,7 +140,14 @@ def export(conn, path: Path, *, archive_id: str = "main",
     counters = Counters()
     body = hashlib.sha256()
 
-    with fileops.publishing(path, encoding="utf-8", newline="\n") as handle:
+    if config is None:
+        publication = fileops.publishing(path, encoding="utf-8", newline="\n", durable=True)
+    else:
+        from . import exports  # noqa: PLC0415
+
+        publication = exports.publishing_release(config, path, kind="recovery", encoding="utf-8",
+                                                 **exports.release_policy(conn))
+    with publication as handle:
         def write(record: dict) -> None:
             line = json.dumps(record, ensure_ascii=False, sort_keys=True)
             body.update(line.encode("utf-8"))

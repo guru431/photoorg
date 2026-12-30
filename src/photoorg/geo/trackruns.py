@@ -64,6 +64,7 @@ class TrackCounters:
     rejected: int = 0
     shifted: int = 0
     duplicates: int = 0
+    outliers: int = 0
     points_total: int = 0
     failed_sources: int = 0
     #: Источники, выключенные в конфигурации: их точки больше не используются.
@@ -240,6 +241,7 @@ def import_tracks(config: Config, conn, *, only: list[str] | None = None,
                 # конфигурации больше нет, деактивируется. Частичный прогон
                 # (`--only`) о невыбранных источниках ничего не утверждает.
                 counters.deactivated = tracks_mod.deactivate_missing(conn, seen_codes)
+            counters.outliers = tracks_mod.mark_outliers(conn)
             counters.duplicates = tracks_mod.deduplicate(conn)
             conn.commit()
         except BaseException:
@@ -260,7 +262,7 @@ def import_tracks(config: Config, conn, *, only: list[str] | None = None,
     counters.points_total = conn.execute(
         "SELECT COUNT(*) AS n FROM track_points p "
         "JOIN track_sources s ON s.id = p.track_source_id "
-        "WHERE p.duplicate = 0 AND s.active = 1").fetchone()["n"]
+        "WHERE p.duplicate = 0 AND p.outlier = 0 AND s.active = 1").fetchone()["n"]
 
     # Отказ источника делает прогон частичным, а не завершённым: часть точек
     # заведомо не обновлена, и подбор координат работает по устаревшему срезу.
@@ -328,15 +330,21 @@ def _import_one(config: Config, conn, entry: dict,
                     database, settings.get("session", "my"), spec.device)
                 normalizer = tracks_mod.normalize_phonetrack
 
-        conn.execute("BEGIN IMMEDIATE")
         try:
-            result = tracks_mod.store(conn, spec, stream, normalizer)
+            result = tracks_mod.stage_points(conn, spec, stream, normalizer)
+            # У staging отдельное хранилище SQLite. До публикации основной
+            # каталог свободен для веб-записей, в том числе при медленном MySQL.
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            tracks_mod.replace_staged(conn, result)
             conn.commit()
         except BaseException:
             # По той же причине, что и у пересборки пометок: прерванный Ctrl+C
             # импорт иначе доезжал до коммита в close_run наполовину загруженным.
             conn.rollback()
             raise
+        finally:
+            tracks_mod.discard_staged(conn)
         return result
     finally:
         if database is not None:
@@ -590,8 +598,9 @@ def build_candidates(config: Config, conn, *,
 
     # Глобальное отсутствие кандидата доказано только полным прогоном; при
     # частичном можно чистить лишь успешно рассчитанные области.
-    conn.execute("BEGIN IMMEDIATE")
     try:
+        prepared = dependencies.prepare(conn, "geo-candidates") if status == "completed" else {}
+        conn.execute("BEGIN IMMEDIATE")
         if status == "completed" and initial_inputs != _candidate_input_revisions(conn):
             status = "partial"
             notes.append("Даты, треки или поправки часов изменились во время подбора.")
@@ -605,7 +614,7 @@ def build_candidates(config: Config, conn, *,
         # прерванного список предложений неполон, и объявлять кандидатов
         # соответствующими текущим датам и трекам было бы неправдой.
         if status == "completed":
-            dependencies.stamp(conn, "geo-candidates", run_id=run_id)
+            dependencies.stamp(conn, "geo-candidates", run_id=run_id, prepared=prepared)
         else:
             conn.execute("DELETE FROM artifact_state WHERE artifact='geo-candidates'")
         conn.commit()

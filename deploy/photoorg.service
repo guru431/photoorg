@@ -1,0 +1,19 @@
+[Unit]
+Description=Photoorg web interface
+Requires=photoorg.socket
+After=photoorg.socket
+RequiresMountsFor=/mnt/photos
+
+[Service]
+User=photoorg
+Group=photoorg
+WorkingDirectory=/opt/photoorg
+ExecStart=/opt/photoorg/.venv/bin/photoorg serve
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/opt/photoorg/data
+Restart=on-failure

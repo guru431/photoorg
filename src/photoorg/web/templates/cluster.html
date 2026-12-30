@@ -19,6 +19,15 @@
 </p>
 {% endif %}
 
+{% if bridges %}
+<p class="notice">
+  Если исключить из локального графа эти лица, связанные группы подтверждённых
+  лиц разделятся на части размером {{ bridges.sizes | join(', ') }}.
+  Проверьте возможные связи в кадрах
+  {% for face in bridges.faces %}<a href="{{ prefix }}/media/{{ face.media_id }}">{{ face.media_id }}</a>{% if not loop.last %}, {% endif %}{% endfor %}.
+</p>
+{% endif %}
+
 {% if not manifest %}
 <p class="notice">
   Разметка отклоняется: проверочная выборка не зафиксирована

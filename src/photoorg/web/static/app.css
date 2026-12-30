@@ -882,3 +882,6 @@ code { color: var(--primary-dark); font-family: "Cascadia Mono", Consolas, monos
   .app-layout { display: block; padding: 0; }
   main { min-height: 0; padding: 0; border: 0; box-shadow: none; }
 }
+.story-reason { white-space: normal; overflow-wrap: anywhere; }
+.photo-viewer img { touch-action: pan-y pinch-zoom; }
+.geo-picker-map { height: min(45vh, 360px); min-height: 220px; margin-block: .6rem; }

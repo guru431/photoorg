@@ -23,12 +23,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths
-from .config import (ARCHIVE_ID, Config, ConfigError, check_writable_target,
+from .config import (ARCHIVE_ID, Config, ConfigError, check_keys, check_writable_target,
                      find_project_root, pack_index, resolved_path)
 from .config import load as load_config
 from .media import packstore
 
 WORKSPACE_FILE = "photoorg.toml"
+WORKSPACE_KEYS = {"workspace": {"directory": None, "default": None}, "archive": None}
+ENTRY_KEYS = dict.fromkeys(("id", "title", "config"))
 DEFAULT_DIRECTORY = "data/people.sqlite3"
 DEFAULT_ARCHIVE_ID = "main"
 
@@ -54,6 +56,10 @@ class Workspace:
     path: Path | None
     directory: Path
     archives: tuple[ArchiveEntry, ...]
+
+    @property
+    def sessions(self) -> Path:
+        return self.directory.with_name("web-sessions.sqlite3")
 
     @property
     def ids(self) -> tuple[str, ...]:
@@ -85,6 +91,7 @@ def _text(raw: dict, key: str, where: str, default: str = "") -> str:
 
 def _entry_of(raw: dict, root: Path, position: int, filename: str) -> ArchiveEntry:
     where = f"{filename}, [[archive]] №{position}"
+    check_keys(raw, ENTRY_KEYS, where)
     archive_id = _text(raw, "id", where).strip()
     if not archive_id:
         raise ConfigError(
@@ -125,7 +132,11 @@ def load(path: str | Path | None = None, project_root: Path | None = None) -> Wo
         return synthesize(root)
 
     with open(resolved, "rb") as handle:
-        data = tomllib.load(handle)
+        try:
+            data = tomllib.load(handle)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{resolved.name}: {exc}") from exc
+    check_keys(data, WORKSPACE_KEYS, resolved.name)
 
     archive_raw = data.get("archive", [])
     if not isinstance(archive_raw, list) or not all(isinstance(raw, dict) for raw in archive_raw):
@@ -178,9 +189,19 @@ def validate(space: Workspace, *, selected: Config | None = None) -> None:
     Проверяется он против архивов **всех** архивов пространства — справочник
     один, а корней много.
     """
+    directory = resolved_path(space.directory)
+    sessions = resolved_path(space.sessions)
+    if kind := paths.network_filesystem(directory):
+        raise ConfigError(f"[workspace].directory должен лежать на локальном диске "
+                          f"для SQLite. Обнаружена сетевая файловая система {kind}.")
     files: dict[str, tuple[str, str]] = {
-        paths.path_key(resolved_path(space.directory)): ("справочник", "база людей"),
+        paths.path_key(directory): ("справочник", "база людей"),
     }
+    if paths.path_key(sessions) in files:
+        raise ConfigError("Справочник людей и база веб-сессий должны быть разными файлами.")
+    if space.sessions.is_symlink() or paths.network_filesystem(sessions):
+        raise ConfigError("База веб-сессий должна быть обычным файлом на локальном диске.")
+    files[paths.path_key(sessions)] = ("веб-интерфейс", "база сессий")
     identities: dict[tuple[int, int], tuple[str, str]] = {}
     try:
         info = space.directory.stat()
@@ -203,6 +224,7 @@ def validate(space: Workspace, *, selected: Config | None = None) -> None:
             # (FINDINGS, 2026-08-15).
             continue
         check_writable_target(config, "[workspace].directory", space.directory)
+        check_writable_target(config, "web-sessions.sqlite3", sessions)
         for role, target in (("база SQLite", config.storage.database),
                              ("индекс контейнеров", packstore.index_path(config)),
                              ("индекс карты", pack_index(config))):

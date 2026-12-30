@@ -94,7 +94,7 @@ def test_upgrade_reclassifies_only_old_near_copies_with_different_hashes(tmp_pat
 def test_upgrade_reopens_only_incomplete_exif_rollbacks(tmp_path, monkeypatch):
     with closing(db.connect(tmp_path / "catalog.sqlite3")) as conn:
         with monkeypatch.context() as previous_schema:
-            previous_schema.setattr(db, "MIGRATIONS", MIGRATIONS[:-1])
+            previous_schema.setattr(db, "MIGRATIONS", tuple(m for m in MIGRATIONS if m.version < 42))
             db.apply_migrations(conn)
         cases = [("partial", "tags", "mismatched"),
                  ("complete", "tags", "rolled-back"),
@@ -111,7 +111,8 @@ def test_upgrade_reopens_only_incomplete_exif_rollbacks(tmp_path, monkeypatch):
                 (batch, status))
         conn.commit()
 
-        assert [item.version for item in db.apply_migrations(conn)] == [42]
+        assert [item.version for item in db.apply_migrations(conn)
+                if item.version <= 42] == [42]
         batches = conn.execute("SELECT batch_id, status, rolled_back_at FROM exif_write_batches")
         assert {row[0]: tuple(row)[1:] for row in batches} == {
             "partial": ("failed", None),
@@ -202,6 +203,15 @@ CHECKSUMS = {
     40: "be5a74633a4ef0f5556868b1fc92767e6120b17276639cae02e50e95f304b95b",
     41: "3ca6b6679721edc5ea8d84b96d54e5ad90e9c8f00edaa456e2ba8121fd42172e",
     42: "581c0b256e57a8d9255ad5cadfaf1acf865c9a7575c39c27a844c51151de9ffc",
+    43: "fc4e99714f806fe7416636b250473604f371ecf5ec4cfba5577a7852e3bc0348",
+    44: "a7822a5178d58eec4cebae8a99a95ccf5510b98a79c9668534942e4a3b654640",
+    45: "769e47ba2afbf87a06c2dcf3950504349833acbf03110b909b72dd396b7aedc8",
+    46: "4c3733eb2bb2ca474c649aa22a368b7506c6042b7c9eb6588efc5a1af4c735a3",
+    47: "400cbec03e2953a2b1a8c96da220598fd21adf6737ab3ed8cc8c45c68d85a7a2",
+    48: "8953cffcf5eff7362f0a6badbbe7a81a066dd5964bebddbf2a1019fe3caceccd",
+    49: "ed2628608d260ddb6c55913d3dd6e3c5c37d3094445c73cbfcdc1e92b6cee4e2",
+    50: "504fd3d9bfb003cef800f5a4ac2fa0b680956910755275f3ca500b6af93367e1",
+    51: "6edb305fba02f1948b673409296dad933dba8ee12f50ba1acd23540efe2e38fc",
 }
 
 
@@ -211,6 +221,7 @@ def digest(migration: Migration) -> str:
 
 
 def test_applied_migrations_are_never_edited():
+    assert [item.version for item in MIGRATIONS] == list(range(1, len(MIGRATIONS) + 1))
     actual = {item.version: digest(item) for item in MIGRATIONS}
     changed = sorted(version for version, value in actual.items()
                      if version in CHECKSUMS and CHECKSUMS[version] != value)

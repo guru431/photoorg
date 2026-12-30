@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% import "_grid.html" as ui %}
+{% block main %}
+<h2>Сверка внешней папки</h2>
+<p><a href="{{ prefix }}/calendar">К календарю</a></p>
+{% if archives %}
+<form method="get" action="{{ prefix }}/reconcile">
+  <label>Временный архив
+    <select name="source" required>
+      <option value="">Выберите источник</option>
+      {% for archive in archives %}
+      <option value="{{ archive.id }}"{% if source == archive.id %} selected{% endif %}>{{ archive.title }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Месяц <input type="month" name="month" value="{{ month }}" required></label>
+  <button>Сверить</button>
+</form>
+{% else %}
+<p>Откройте внешний каталог через <code>photoorg scratch open</code> и проиндексируйте его.</p>
+{% endif %}
+{% if found %}
+<h3>Покрытие полными контрольными суммами</h3>
+<ul>
+  {% for own in coverage %}
+  <li>{{ own.archive }} · {{ own.hashed }} из {{ own.indexed }} кадров</li>
+  {% endfor %}
+</ul>
+<p>При неполном покрытии новый кандидат может уже быть в архиве.</p>
+<nav aria-label="Результаты сверки">
+  {% set query = "source=" ~ (source | urlencode) ~ "&month=" ~ (month | urlencode) %}
+  {% for key, label in queues.items() %}
+  <a href="{{ prefix }}/reconcile?{{ query }}&amp;queue={{ key }}"
+     {% if key == queue %}aria-current="page"{% endif %}>{{ label }} ({{ counts[key] }})</a>
+  {% endfor %}
+</nav>
+{{ ui.grid(items, root ~ "/a/" ~ source, empty="В этой очереди нет кадров") }}
+{{ ui.pager(prefix ~ "/reconcile", query ~ "&queue=" ~ queue, offset, limit, queue_total) }}
+<form method="post" action="{{ prefix }}/reconcile">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="source" value="{{ source }}">
+  <input type="hidden" name="month" value="{{ month }}">
+  <input type="hidden" name="signature" value="{{ signature }}">
+  <label>Решение
+    <select name="verdict" required>
+      <option value="">Выберите решение</option>
+      <option value="checked">Источник проверен</option>
+      <option value="needs-import">Нужен перенос кадров</option>
+    </select>
+  </label>
+  <label>Заметка <input name="note" maxlength="1000"></label>
+  <button>Записать в календарь</button>
+</form>
+{% endif %}
+{% endblock %}

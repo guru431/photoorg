@@ -65,6 +65,13 @@ def _geo(conn, *, limit: int) -> list[dict]:
     return rows
 
 
+_LIVE_SERIES = """
+FROM series s JOIN series_members m ON m.series_id = s.id
+JOIN media_files f ON f.id = m.media_id AND f.state = 'indexed'
+WHERE s.best_source <> 'manual' GROUP BY s.id HAVING COUNT(*) > 1
+"""
+
+
 def _series(conn, *, limit: int) -> list[dict]:
     """Серии, где лучший кадр выбран расчётом, а не человеком.
 
@@ -72,10 +79,9 @@ def _series(conn, *, limit: int) -> list[dict]:
     уже решил, — самый быстрый способ сделать сессию бессмысленной.
     """
     rows = [dict(row) for row in conn.execute(
-        "SELECT s.id, s.member_count, s.camera_model, s.started_at, "
-        "s.best_media_id, s.best_source FROM series s "
-        "WHERE s.best_source <> 'manual' "
-        "ORDER BY s.member_count DESC, s.id LIMIT ?", (limit,))]
+        "SELECT s.id, COUNT(*) AS member_count, s.camera_model, s.started_at, "
+        "s.best_media_id, s.best_source " + _LIVE_SERIES
+        + "ORDER BY member_count DESC, s.id LIMIT ?", (limit,))]
     if not rows:
         return rows
     marks = ",".join("?" * len(rows))
@@ -85,14 +91,22 @@ def _series(conn, *, limit: int) -> list[dict]:
             f"SELECT m.series_id, m.media_id, m.rank, md.cache_key, "
             f"COALESCE(qf.score, q.score) AS score "
             f"FROM series_members m "
+            f"JOIN media_files f ON f.id = m.media_id AND f.state = 'indexed' "
             f"LEFT JOIN media_derivatives md ON md.media_id = m.media_id "
             f"LEFT JOIN quality_results q ON q.media_id = m.media_id "
             f"LEFT JOIN quality_face_results qf ON qf.media_id = m.media_id "
             f"WHERE m.series_id IN ({marks}) ORDER BY m.rank", ids):
         members.setdefault(int(row["series_id"]), []).append(dict(row))
+    ready = []
     for row in rows:
         row["members"] = members.get(row["id"], [])
-    return rows
+        if len(row["members"]) < 2:
+            continue
+        row["member_count"] = len(row["members"])
+        if not any(member["media_id"] == row["best_media_id"] for member in row["members"]):
+            row["best_media_id"] = row["members"][0]["media_id"]
+        ready.append(row)
+    return ready
 
 
 def remaining(conn, kind: str) -> int:
@@ -105,6 +119,7 @@ def remaining(conn, kind: str) -> int:
     if kind == "faces":
         return int(conn.execute(
             "SELECT COUNT(*) AS n FROM face_detections d "
+            "JOIN media_files f ON f.id = d.media_id AND f.state = 'indexed' "
             "LEFT JOIN face_suggestions s ON s.face_id = d.id "
             "WHERE " + queries.UNRESOLVED).fetchone()["n"])
     if kind == "geo":
@@ -117,7 +132,7 @@ def remaining(conn, kind: str) -> int:
         ).fetchone()["n"])
     if kind == "series":
         return int(conn.execute(
-            "SELECT COUNT(*) AS n FROM series WHERE best_source <> 'manual'"
+            "SELECT COUNT(*) AS n FROM (SELECT s.id " + _LIVE_SERIES + ")"
         ).fetchone()["n"])
     return 0
 

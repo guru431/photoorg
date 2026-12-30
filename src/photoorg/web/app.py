@@ -218,13 +218,16 @@ def _too_many(seconds: int) -> PlainTextResponse:
     return response
 
 
-def _session_cookie(request: Request, application: Application) -> str:
+def _session_cookie(request: Request, application: Application, *,
+                    identifier: str | None = None, clear: bool = False) -> str:
     """Заголовок установки сессии, ограниченный префиксом монтирования.
 
     Префикс берётся из запроса, а не из конфигурации: `root_path` знает ASGI, и
     второй источник того же значения разошёлся бы с первым молча.
     """
-    return application.session.cookie_header(request.scope.get("root_path", ""))
+    return application.session.cookie_header(request.scope.get("root_path", ""),
+                                             secure=application.port is None,
+                                             identifier=identifier, clear=clear)
 
 
 def _small_form(request: Request) -> bool:
@@ -246,11 +249,19 @@ def _small_form(request: Request) -> bool:
     return bool(length and _length_fits(length.encode("latin-1"), MAX_BODY_BYTES))
 
 
+def _outward_path(request: Request) -> str:
+    root = request.scope.get("root_path", "").rstrip("/")
+    path = request.scope["path"]
+    if root and (path == root or path.startswith(root + "/")):
+        return path
+    return root + path
+
+
 def _sign_in(request: Request, *, password: bool = False) -> HTMLResponse:
     """Страница входа. Отдаётся с 401: сессии нет, данных не отдано."""
     return HTMLResponse(
         environment.get_template("signin.html").render(
-            action=request.scope.get("root_path", "") + request.url.path,
+            action=_outward_path(request),
             field=security.TOKEN_FIELD, password=password),
         status_code=401)
 
@@ -300,17 +311,24 @@ def create_app(application: Application, *, root_path: str = "") -> FastAPI:
     @app.middleware("http")
     async def gate(request: Request, call_next):
         """Host, сессия и происхождение запроса — до любого обработчика."""
-        if not security.host_allowed(request.headers.get("Host"), application.port,
+        host = request.headers.get("Host")
+        if not security.host_allowed(host, application.port,
                                      application.bound):
             # Чужое имя, ведущее на 127.0.0.1, обходит и политику одного
             # источника, и cookie SameSite, но заголовок Host остаётся чужим.
             _refused(request, "host")
             return _deny(403, "Недопустимый заголовок Host")
 
+        for path in (request.scope.get("root_path", ""), request.scope["path"]):
+            if (path and (not path.startswith("/") or path.startswith("//")
+                          or "\\" in path or any(ord(char) < 32 for char in path))):
+                return _deny(400, "Недопустимый путь запроса")
+
         if request.method not in security.SAFE_METHODS:
             if not security.same_origin_request(request.headers.get("Origin"),
                                                 request.headers.get("Sec-Fetch-Site"),
-                                                application.port, application.bound):
+                                                application.port, application.bound,
+                                                host=host):
                 _refused(request, "origin")
                 return _deny(403, "Запрос пришёл со стороннего источника")
 
@@ -329,21 +347,40 @@ def create_app(application: Application, *, root_path: str = "") -> FastAPI:
             # `Location` без префикса уводил бы браузер из `/photos/` в корень
             # чужого сайта — то есть первый же переход по ссылке с токеном
             # выбрасывал бы из интерфейса.
-            target = (request.scope.get("root_path", "") + request.url.path
-                      + (f"?{urlencode(rest)}" if rest else ""))
+            target = _outward_path(request) + (f"?{urlencode(rest)}" if rest else "")
             response = RedirectResponse(target, status_code=302)
             response.headers["Set-Cookie"] = _session_cookie(request, application)
             return response
 
         cookie = request.cookies.get(security.SESSION_COOKIE)
-        if application.session.matches(cookie):
+        if application.session.matches(cookie, touch=True):
+            root = request.scope.get("root_path", "").rstrip("/")
+            route = request.scope["path"]
+            if root and route.startswith(root + "/"):
+                route = route[len(root):]
+            if request.method == "POST" and route in ("/logout", "/logout-all"):
+                if not _small_form(request):
+                    return _deny(400, "Недопустимая форма выхода")
+                try:
+                    value = (await request.form()).get(security.CSRF_FIELD)
+                except (FormParserError, ClientDisconnect):
+                    return _deny(400, "Недопустимая форма выхода")
+                if (not isinstance(value, str) or not value.isascii()
+                        or not application.session.csrf_ok(value)):
+                    return _deny(403, "Форма выхода не прошла проверку")
+                application.session.revoke(cookie, all_sessions=route == "/logout-all")
+                response = RedirectResponse(root + "/", status_code=303)
+                response.headers["Set-Cookie"] = _session_cookie(request, application, clear=True)
+                if application.port is None and not root:
+                    response.headers["Clear-Site-Data"] = '"cache"'
+                return response
             response = await call_next(request)
             # Cookie переставляется на каждом запросе, и срок отсчитывается от
             # последнего захода, а не от входа. Иначе сессия истекала бы прямо
             # посреди работы, а её продление стоило бы человеку похода за
             # секретом на сервер — ровно то, от чего пароль и заводился.
             response.headers.append("Set-Cookie",
-                                    _session_cookie(request, application))
+                                    _session_cookie(request, application, identifier=cookie))
             return response
 
         password_mode = application.session.password_hash is not None
@@ -371,7 +408,7 @@ def create_app(application: Application, *, root_path: str = "") -> FastAPI:
             if application.session.accepts_secret(given):
                 throttle.passed()
                 response = RedirectResponse(
-                    request.scope.get("root_path", "") + request.url.path,
+                    _outward_path(request),
                     status_code=303)
                 response.headers["Set-Cookie"] = _session_cookie(request, application)
                 return response
@@ -502,6 +539,30 @@ class Server:
         return self.socket_path if self.socket_path is not None else (self.host, self.port)
 
 
+def _systemd_listener(socket_path: str | None) -> socket.socket | None:
+    if os.name != "posix" or os.environ.get("LISTEN_PID") != str(os.getpid()):
+        return None
+    count = os.environ.pop("LISTEN_FDS", "")
+    os.environ.pop("LISTEN_PID", None)
+    os.environ.pop("LISTEN_FDNAMES", None)
+    if count != "1" or not socket_path:
+        raise ConfigError("photoorg serve ожидает один сокет systemd и настроенный [web].socket")
+    try:
+        inherited = socket.socket(fileno=3)
+    except OSError as exc:
+        raise ConfigError(f"Не удалось принять сокет systemd: {exc}") from exc
+    try:
+        inherited.set_inheritable(False)
+        if (inherited.family != socket.AF_UNIX or inherited.type != socket.SOCK_STREAM
+                or not inherited.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                or inherited.getsockname() != socket_path):
+            raise ConfigError(f"Сокет systemd не слушает ожидаемый путь {socket_path}")
+    except BaseException:
+        inherited.close()
+        raise
+    return inherited
+
+
 def create(source: Config | Workspace, *, host: str = "127.0.0.1", port: int = 8765,
            token: str | None = None, password_hash: str | None = None,
            socket_path: str | None = None,
@@ -515,14 +576,16 @@ def create(source: Config | Workspace, *, host: str = "127.0.0.1", port: int = 8
 
     При `socket_path` слушается unix-сокет. Оставшийся от прошлого запуска файл
     удаляется: `bind` на существующий путь отказывает, и служба, перезапущенная
-    после падения, не поднялась бы вовсе. Прав файлу здесь не назначается — их
-    даёт systemd через `RuntimeDirectory` и `UMask`, и делать это в двух местах
-    значило бы иметь два ответа на вопрос, кто может подключиться.
+    после падения, не поднялась бы вовсе. Сокетом от systemd управляет его unit.
     """
     workspace = source if isinstance(source, Workspace) else of_config(source)
 
     identity: tuple[int, int] | None = None
-    if socket_path:
+    inherited = _systemd_listener(socket_path)
+    if inherited is not None:
+        sock = inherited
+        bound = None
+    elif socket_path:
         if not hasattr(socket, "AF_UNIX"):
             raise ConfigError(
                 "unix-сокетов на этой платформе нет: слушать [web].socket "
@@ -530,9 +593,16 @@ def create(source: Config | Workspace, *, host: str = "127.0.0.1", port: int = 8
                 "интерфейс по TCP — photoorg serve --port 8765.")
         prepare_socket_path(socket_path)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.bind(socket_path)
-        sock.listen(128)
-        identity = socket_identity(socket_path)
+        try:
+            sock.bind(socket_path)
+            identity = socket_identity(socket_path)
+            if os.name == "posix":
+                os.chmod(socket_path, 0o660)
+            sock.listen(128)
+        except BaseException:
+            sock.close()
+            release_socket_path(socket_path, identity)
+            raise
         bound = None
     else:
         sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,

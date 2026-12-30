@@ -329,7 +329,8 @@ def solve_group(index: TrackIndex, local_times: list[int], coordinates=None,
         if anchors:
             for position, known in anchors:
                 shifted = local_times[position] - offset
-                distance = index.nearest_distance(shifted, known[0], known[1])
+                distance = (index.nearest_distance(shifted, known[0], known[1])
+                            if index.times[0] <= shifted <= index.times[-1] else None)
                 distances.append(OUTSIDE_PENALTY_M if distance is None else distance)
         else:
             for moment in local_times:

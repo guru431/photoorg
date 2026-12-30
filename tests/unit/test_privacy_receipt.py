@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -47,7 +46,7 @@ def test_receipts_with_colliding_sanitized_aliases_get_unique_paths(tmp_path):
     assert all(path.is_file() for path in paths)
 
 
-@pytest.mark.parametrize("stage", ["write", "replace"])
+@pytest.mark.parametrize("stage", ["fsync", "replace"])
 def test_failed_publication_removes_temporary_receipt(tmp_path, monkeypatch, stage):
     config = SimpleNamespace(storage=SimpleNamespace(reports=tmp_path))
     payload = privacy.receipt(person_id=7, alias="P01", totals={"faces": 1},
@@ -56,14 +55,9 @@ def test_failed_publication_removes_temporary_receipt(tmp_path, monkeypatch, sta
     previous = target.read_bytes()
 
     def denied(*args, **kwargs):
-        if stage == "write":
-            args[0].write_bytes(b"partial receipt")
         raise PermissionError("publication denied")
 
-    if stage == "write":
-        monkeypatch.setattr(Path, "write_text", denied)
-    else:
-        monkeypatch.setattr(privacy.os, "replace", denied)
+    monkeypatch.setattr(privacy.os, stage, denied)
     with pytest.raises(PermissionError, match="publication denied"):
         privacy.write_receipt(config, payload)
 
@@ -82,7 +76,7 @@ def test_cleanup_failure_preserves_the_publication_error(tmp_path, monkeypatch):
         raise PermissionError("cleanup denied")
 
     monkeypatch.setattr(privacy.os, "replace", failed_replace)
-    monkeypatch.setattr(Path, "unlink", failed_unlink)
+    monkeypatch.setattr(privacy.os, "remove", failed_unlink)
     with pytest.raises(OSError, match="replace failed") as caught:
         privacy.write_receipt(config, payload)
     assert "cleanup denied" in caught.value.__notes__[0]

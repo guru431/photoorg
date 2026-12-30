@@ -180,12 +180,17 @@ def event(conn, event_id: int) -> dict | None:
     return found
 
 
+MEDIA_CONDITION = """
+EXISTS (SELECT 1 FROM curated_event_members m WHERE m.event_id = ?
+        AND substr(f.rel_path_key, 1, LENGTH(m.rel_dir_key)) = m.rel_dir_key)
+"""
+
 MEDIA = """
 SELECT f.id, f.rel_path, md.cache_key, ed.effective_at AS taken_at
 FROM media_files f
 LEFT JOIN media_effective_dates ed ON ed.media_id = f.id
 LEFT JOIN media_derivatives md ON md.media_id = f.id
-WHERE f.state = 'indexed' AND ({condition})
+WHERE f.state = 'indexed' AND """ + MEDIA_CONDITION + """
 ORDER BY ed.effective_at IS NULL, ed.effective_at, f.id
 LIMIT ?
 """
@@ -206,16 +211,7 @@ def media_of(conn, event_id: int, *, limit: int = 500) -> list[dict]:
     неизвестная дата — это `effective_at IS NULL`, так что и INNER JOIN не
     отсекал бы ничего (проверено на настоящей схеме, FINDINGS-archive 2026-09-20).
     """
-    found = event(conn, event_id)
-    if not found or not found["members"]:
-        return []
-    parts, params = [], []
-    for member in found["members"]:
-        parts.append("substr(f.rel_path_key, 1, ?) = ?")
-        params += [len(member["rel_dir_key"]), member["rel_dir_key"]]
-    params.append(limit)
-    return [dict(row) for row in conn.execute(
-        MEDIA.format(condition=" OR ".join(parts)), params)]
+    return [dict(row) for row in conn.execute(MEDIA, (event_id, limit))]
 
 
 def event_of_folder(conn, rel_dir: str) -> dict | None:

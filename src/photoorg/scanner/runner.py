@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from queue import SimpleQueue
 
@@ -22,6 +23,7 @@ from .. import db, errors as err, paths, review
 from .. import logging as applog
 from ..config import Config
 from ..metadata import ExifTool, ExifToolTimeout, chunks, normalize
+from ..metadata.normalize import mtime_to_iso
 from .content import ChangedDuringRead, probe, unchanged
 from .walk import STATE_CLOUD_PLACEHOLDER, STATE_SKIPPED_REPARSE, \
     STATE_SKIPPED_SERVICE, Walker
@@ -198,19 +200,27 @@ def utcnow() -> str:
     return datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
 
 
-def mtime_to_iso(mtime_ns: int) -> str:
-    return datetime.fromtimestamp(mtime_ns / 1e9, tz=timezone.utc).isoformat(
-        timespec="seconds")
-
-
 # --- работа с БД ------------------------------------------------------------
+
+def check_new_archive_root(conn, archive: str) -> None:
+    rebound = conn.execute(
+        "SELECT a.unc_path FROM audit_log l JOIN archive_roots a ON a.id=l.object_id "
+        "WHERE l.action='archive-rebind' AND l.object_type='archive-root' "
+        "AND l.old_value=? ORDER BY l.id DESC LIMIT 1", (archive,)).fetchone()
+    if rebound is not None:
+        raise RuntimeError("Каталог уже перепривязан. Проверьте [archive].path "
+                           f"и укажите {rebound['unc_path']}.")
+
 
 def archive_root_id(conn, config: Config) -> int:
     archive = config.archive.path
     row = conn.execute("SELECT id, volume_serial, volume_label, host "
                        "FROM archive_roots WHERE unc_path = ?", (archive,)).fetchone()
     volume = paths.volume_id(archive)
+    if volume.get("filesystem") == "autofs":
+        raise RuntimeError(f"Automount ещё не подключил файловую систему архива {archive}.")
     if row is None:
+        check_new_archive_root(conn, archive)
         cursor = conn.execute(
             "INSERT INTO archive_roots (unc_path, host, volume_serial, volume_label, "
             "filesystem, read_only, created_at, last_seen_at) VALUES (?,?,?,?,?,1,?,?)",
@@ -593,6 +603,16 @@ class Scanner:
             seen_keys: set[str] = set()
             seen_paths: dict[str, str] = {}
             only_keys = {path.lower() for path in only} if only else None
+            pending_writes = []
+
+            def flush_walk() -> None:
+                if not pending_writes:
+                    return
+                with conn:
+                    for write in pending_writes:
+                        write()
+                pending_writes.clear()
+
             # Ключ строки каталога регистр не различает (`rel_path_key`), и на
             # файловой системе, которая различает, два имени сходятся в одну
             # строку: второй файл занял бы её у первого вместе с метаданными,
@@ -607,18 +627,20 @@ class Scanner:
             # обход не вернёт обе записи, и ветка просто не срабатывает.
 
             for entry in walker:
+                if len(pending_writes) >= BLOCK_SIZE:
+                    flush_walk()
                 key = entry.rel_path.lower()
                 if key in seen_keys and seen_paths.get(key) != entry.rel_path:
                     self.counters.case_collisions += 1
                     self.counters.errors += 1
-                    record_error(
+                    pending_writes.append(partial(record_error,
                         conn, media_id=None, run_id=run_id, rel_path=entry.rel_path,
                         stage="walk",
                         classified=err.Classified(
                             err.CASE_COLLISION, False, None,
                             f"имя отличается от {seen_paths.get(key)!r} только "
                             "регистром; строка каталога у них общая, и в индекс "
-                            "взят первый. Переименуйте один из файлов"))
+                            "взят первый. Переименуйте один из файлов")))
                     continue
                 seen_keys.add(key)
                 seen_paths[key] = entry.rel_path
@@ -628,15 +650,15 @@ class Scanner:
                     continue
                 if entry.kind == STATE_SKIPPED_REPARSE:
                     self.counters.skipped_reparse += 1
-                    upsert_media(conn, root_id, run_id, entry.rel_path,
-                                 state=STATE_SKIPPED_REPARSE, size=entry.size,
-                                 mtime_ns=entry.mtime_ns)
+                    pending_writes.append(partial(
+                        upsert_media, conn, root_id, run_id, entry.rel_path,
+                        state=STATE_SKIPPED_REPARSE, size=entry.size, mtime_ns=entry.mtime_ns))
                     continue
                 if entry.kind == STATE_CLOUD_PLACEHOLDER:
                     self.counters.cloud_placeholder += 1
-                    upsert_media(conn, root_id, run_id, entry.rel_path,
-                                 state=STATE_CLOUD_PLACEHOLDER, size=entry.size,
-                                 mtime_ns=entry.mtime_ns)
+                    pending_writes.append(partial(
+                        upsert_media, conn, root_id, run_id, entry.rel_path,
+                        state=STATE_CLOUD_PLACEHOLDER, size=entry.size, mtime_ns=entry.mtime_ns))
                     continue
 
                 self.counters.seen += 1
@@ -672,16 +694,17 @@ class Scanner:
                 if same_content and previous["state"] == STATE_INDEXED \
                         and previous["has_metadata"] and mode != "rehash":
                     self.counters.unchanged += 1
-                    conn.execute("UPDATE media_files SET last_seen_at = ?, "
-                                 "last_scan_run_id = ?, missing_streak = 0 WHERE id = ?",
-                                 (utcnow(), run_id, previous["id"]))
+                    pending_writes.append(partial(
+                        conn.execute, "UPDATE media_files SET last_seen_at = ?, "
+                        "last_scan_run_id = ?, missing_streak = 0 WHERE id = ?",
+                        (utcnow(), run_id, previous["id"])))
                     continue
 
                 if previous["state"] == STATE_INDEXED:
                     self.counters.changed += 1
                 to_process.append((entry.rel_path, entry.size, entry.mtime_ns))
 
-            conn.commit()
+            flush_walk()
 
             for rel_dir, exc in walker.stats.access_errors:
                 classified = err.classify(exc)

@@ -25,13 +25,16 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from . import db, directory, fileops, paths
+from . import ageio, db, directory, fileops, paths
 from .config import resolved_path
+from .locking import LockBusy, WriterLock
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +42,11 @@ log = logging.getLogger(__name__)
 #: знает только имена файлов и не может отличить проверенную копию от негодной.
 STATUS_SUFFIX = ".verified.json"
 CATALOG_NAME = re.compile(
-    r"catalog-\d{8}-\d{6}(?:-\d{6}(?:-[a-f0-9]{32})?)?\.sqlite3\Z")
+    r"catalog-\d{8}-\d{6}(?:-\d{6}(?:-[a-f0-9]{32})?)?\.sqlite3(?:\.age)?\Z")
+ORPHAN_NAME = re.compile(
+    r"(catalog-\d{8}-\d{6}-\d{6}-[a-f0-9]{32})(\.people)?\.sqlite3"
+    r"(\.age)?(\.partial|\.staging)?\Z")
+ORPHAN_AGE_SECONDS = 24 * 60 * 60
 
 
 class BackupError(Exception):
@@ -75,7 +82,24 @@ class VerifyResult:
 
 
 def create(database: Path, backup_dir: Path, *, keep: int = 5,
-           directory_database: Path | None = None) -> BackupInfo:
+           directory_database: Path | None = None,
+           encrypt: ageio.Encrypt | None = None) -> BackupInfo:
+    try:
+        with WriterLock(Path(backup_dir) / ".backup.lock", purpose="backup create"):
+            if encrypt is not None:
+                with ageio.private_stage(Path(database).parent) as local:
+                    plain = _create(database, local, keep=1, directory_database=directory_database,
+                                    private_local=True)
+                    return _publish_encrypted(Path(database), Path(backup_dir), plain,
+                                              encrypt, keep=keep)
+            return _create(database, backup_dir, keep=keep,
+                           directory_database=directory_database)
+    except LockBusy as exc:
+        raise BackupError(f"Каталог копий занят: {exc}") from exc
+
+
+def _create(database: Path, backup_dir: Path, *, keep: int,
+            directory_database: Path | None, private_local: bool = False) -> BackupInfo:
     """Создаёт копию, проверяет её и только потом публикует и применяет ретенцию.
 
     Порядок здесь — суть операции. Пока новая копия не проверена, она не
@@ -97,7 +121,7 @@ def create(database: Path, backup_dir: Path, *, keep: int = 5,
     # API пишет постранично, и на шаре это не работает вовсе (см. шапку модуля).
     # Когда каталог копий и без того локальный, лишнего переноса не будет —
     # `staging` и есть тот самый `.partial` в каталоге назначения.
-    remote = not fileops.same_volume(database.parent, backup_dir)
+    remote = not private_local and not fileops.same_volume(database.parent, backup_dir)
     staging = ((database.parent / f"catalog-{stamp}.sqlite3.staging") if remote
                else target.with_suffix(".sqlite3.partial"))
     arriving = target.with_suffix(".sqlite3.partial")
@@ -116,6 +140,7 @@ def create(database: Path, backup_dir: Path, *, keep: int = 5,
             raise BackupError(f"Имя копии уже занято: {destination}")
         source.replace(destination)
         owned.append(destination)
+        fileops.sync_directory(destination.parent)
 
     # Недособранная копия — это та же база целиком, с именами и биометрией, а
     # ретенция видит только `catalog-*.sqlite3`. Поэтому любой отказ ниже, до
@@ -185,10 +210,46 @@ def create(database: Path, backup_dir: Path, *, keep: int = 5,
     except BaseException:
         _discard(*owned)
         raise
-    prune(backup_dir, keep=keep, database=database)
+    _prune(backup_dir, keep=keep, database=database)
     return BackupInfo(path=target, size=target.stat().st_size,
                       created_at=datetime.now().isoformat(timespec="seconds"),
                       verified=result)
+
+
+def _publish_encrypted(database: Path, backup_dir: Path, plain: BackupInfo,
+                       encrypt: ageio.Encrypt, *, keep: int) -> BackupInfo:
+    target = backup_dir / (plain.path.name + ageio.SUFFIX)
+    original = status_of(plain.path)
+    if not original or not original.get("sha256"):
+        raise BackupError("Нет отметки проверки открытого снимка перед шифрованием.")
+    published: list[Path] = []
+
+    def seal(source: Path, output: Path) -> str:
+        local = source.with_name(output.name)
+        encrypt.seal(source, local)
+        digest = digest_of(local)
+        partial = output.with_name(output.name + ".partial")
+        with partial.open("xb"):
+            published.append(partial)
+        _send(local, partial, digest)
+        fileops.rename_noreplace(partial, output)
+        published.append(output)
+        fileops.sync_directory(output.parent)
+        return digest
+
+    try:
+        people_digest = (seal(companion_of(plain.path), companion_of(target))
+                         if original.get("people_sha256") else None)
+        digest = seal(plain.path, target)
+        result = replace(plain.verified, path=target)
+        write_status(target, result, digest=digest, owner=owner_key(database),
+                     companion_digest=people_digest, plaintext_digest=original["sha256"],
+                     plaintext_companion_digest=original.get("people_sha256"))
+    except BaseException:
+        _discard(*published)
+        raise
+    _prune(backup_dir, keep=keep, database=database)
+    return BackupInfo(target, target.stat().st_size, plain.created_at, result)
 
 
 def _discard(*candidates: Path) -> None:
@@ -211,7 +272,10 @@ def _copy_sqlite(source: Path, target: Path) -> None:
     try:
         copied = sqlite3.connect(target)
         try:
-            conn.backup(copied)
+            conn.backup(copied, pages=256, sleep=0.05)
+            # У старых источников могли остаться удалённые данные:
+            # пересобираем снимок из живых строк без freelist источника.
+            copied.execute("VACUUM")
         finally:
             copied.close()
     finally:
@@ -221,6 +285,8 @@ def _copy_sqlite(source: Path, target: Path) -> None:
 def _send(source: Path, target: Path, expected: str) -> None:
     try:
         shutil.copyfile(source, target)
+        with target.open("r+b") as transferred:
+            os.fsync(transferred.fileno())
     except OSError as exc:
         raise BackupError(
             f"Копия построена, но не доехала в {target.parent}: {exc}") from exc
@@ -242,7 +308,14 @@ def owner_key(database: Path) -> str:
 
 
 def companion_of(backup_path: Path) -> Path:
+    if is_encrypted(backup_path):
+        plain = backup_path.with_suffix("")
+        return plain.with_suffix(".people.sqlite3.age")
     return backup_path.with_suffix(".people.sqlite3")
+
+
+def is_encrypted(backup_path: Path) -> bool:
+    return Path(backup_path).suffix.lower() == ageio.SUFFIX
 
 
 def status_path(backup_path: Path) -> Path:
@@ -263,7 +336,8 @@ def digest_of(path: Path) -> str:
 
 def write_status(backup_path: Path, result: "VerifyResult", *,
                  digest: str | None = None, owner: str | None = None,
-                 companion_digest: str | None = None) -> Path:
+                 companion_digest: str | None = None, plaintext_digest: str | None = None,
+                 plaintext_companion_digest: str | None = None) -> Path:
     """Фиксирует результат проверки рядом с копией — и удостоверение самой копии.
 
     Без этой отметки ретенция знает только имена файлов и не может отличить
@@ -281,6 +355,8 @@ def write_status(backup_path: Path, result: "VerifyResult", *,
     """
     path = status_path(backup_path)
     stat = Path(backup_path).stat()
+    sealed = {"plaintext_sha256": plaintext_digest,
+              "people_plaintext_sha256": plaintext_companion_digest} if plaintext_digest else {}
     fileops.publish_text(path, json.dumps({
         "ok": result.ok,
         "verified_at": db.utcnow(),
@@ -291,7 +367,8 @@ def write_status(backup_path: Path, result: "VerifyResult", *,
         "people_sha256": companion_digest,
         "problems": result.problems,
         "counts_match": not result.mismatched if result.source_counts else None,
-    }, ensure_ascii=False), encoding="utf-8")
+        **sealed,
+    }, ensure_ascii=False), encoding="utf-8", durable=True)
     return path
 
 
@@ -322,6 +399,9 @@ def is_known_good(backup_path: Path) -> bool:
     if not payload or not payload.get("ok") or payload.get("pruning"):
         return False
     if payload.get("size") is None or payload.get("mtime_ns") is None:
+        return False
+    if is_encrypted(backup_path) and (not payload.get("sha256") or not payload.get("plaintext_sha256")
+            or bool(payload.get("people_sha256")) != bool(payload.get("people_plaintext_sha256"))):
         return False
     if payload.get("people_sha256") and not companion_of(backup_path).is_file():
         return False
@@ -381,7 +461,7 @@ def existing(backup_dir: Path, *, database: Path | None = None) -> list[Path]:
         return []
     owner = owner_key(database) if database is not None else None
     found = []
-    for path in backup_dir.glob("catalog-*.sqlite3"):
+    for path in backup_dir.glob("catalog-*.sqlite3*"):
         if not CATALOG_NAME.fullmatch(path.name):
             continue
         status = status_of(path) or {}
@@ -391,6 +471,16 @@ def existing(backup_dir: Path, *, database: Path | None = None) -> list[Path]:
 
 
 def prune(backup_dir: Path, *, keep: int, database: Path | None = None) -> list[Path]:
+    if not Path(backup_dir).is_dir():
+        return []
+    try:
+        with WriterLock(Path(backup_dir) / ".backup.lock", purpose="backup prune"):
+            return _prune(backup_dir, keep=keep, database=database)
+    except LockBusy as exc:
+        raise BackupError(f"Каталог копий занят: {exc}") from exc
+
+
+def _prune(backup_dir: Path, *, keep: int, database: Path | None) -> list[Path]:
     """Удаляет копии сверх ретенции. Старая копия содержит биометрию — она
     удаляется, а не остаётся «на всякий случай» (раздел 11 плана).
 
@@ -403,7 +493,7 @@ def prune(backup_dir: Path, *, keep: int, database: Path | None = None) -> list[
     backup_dir = Path(backup_dir)
     files = existing(backup_dir, database=database)
     records = {}
-    for marker in backup_dir.glob(f"catalog-*.sqlite3{STATUS_SUFFIX}"):
+    for marker in backup_dir.glob(f"catalog-*.sqlite3*{STATUS_SUFFIX}"):
         path = marker.with_name(marker.name.removesuffix(STATUS_SUFFIX))
         if CATALOG_NAME.fullmatch(path.name):
             status = status_of(path)
@@ -420,6 +510,7 @@ def prune(backup_dir: Path, *, keep: int, database: Path | None = None) -> list[
         owner = owner_key(database)
     good = [path for path in files if is_known_good(path)]
     protected = good[-1] if good else None
+    plain = next((path for path in reversed(good) if not is_encrypted(path)), None)
 
     removed: list[Path] = []
     candidates = set(files[:-keep] if keep > 0 else files)
@@ -431,13 +522,15 @@ def prune(backup_dir: Path, *, keep: int, database: Path | None = None) -> list[
         if status.get("pruning") or (protected and path < protected and not path.exists()):
             candidates.add(path)
     for path in sorted(candidates):
-        if protected is not None and path == protected:
+        if path in {protected, plain}:
             continue
-        status = records[path]
+        status = records.get(path)
+        if status is None:
+            continue
         if not status.get("pruning"):
             fileops.publish_text(status_path(path), json.dumps({**status, "pruning": True},
                                                               ensure_ascii=False),
-                                 encoding="utf-8")
+                                 encoding="utf-8", durable=True)
         path.unlink(missing_ok=True)
         companion_of(path).unlink(missing_ok=True)
         status_path(path).unlink(missing_ok=True)
@@ -445,13 +538,81 @@ def prune(backup_dir: Path, *, keep: int, database: Path | None = None) -> list[
     return removed
 
 
+def abandoned(backup_dir: Path, database: Path, *, now: float | None = None) -> list[Path]:
+    """Распознаёт старые файлы публикации без удостоверения; `.rejected` сохраняет."""
+    backup_dir = Path(backup_dir)
+    database = Path(database)
+    cutoff = (time.time() if now is None else now) - ORPHAN_AGE_SECONDS
+    found = []
+    for root in {backup_dir, database.parent}:
+        for path in root.glob("catalog-*sqlite3*"):
+            match = ORPHAN_NAME.fullmatch(path.name)
+            if match is None or path.is_symlink():
+                continue
+            stamp, _, encrypted_suffix, phase = match.groups()
+            if ((root == backup_dir and phase != ".staging")
+                    or (root == database.parent and phase == ".staging")):
+                published = root / f"{stamp}.sqlite3{encrypted_suffix or ''}"
+                if phase is None and os.path.lexists(status_path(published)):
+                    continue
+                try:
+                    old = path.is_file() and path.stat().st_mtime < cutoff
+                except FileNotFoundError:
+                    continue
+                if old:
+                    found.append(path)
+    return sorted(found)
+
+
+def gc(backup_dir: Path, database: Path, *, apply: bool = False) -> list[Path]:
+    if not apply:
+        return abandoned(backup_dir, database)
+    try:
+        with WriterLock(Path(backup_dir) / ".backup.lock", purpose="backup gc"):
+            found = abandoned(backup_dir, database)
+            for path in found:
+                path.unlink(missing_ok=True)
+            return found
+    except LockBusy as exc:
+        raise BackupError(f"Каталог копий занят: {exc}") from exc
+
+
 def latest(backup_dir: Path, *, database: Path | None = None) -> Path | None:
     files = existing(backup_dir, database=database)
     return files[-1] if files else None
 
 
+@contextmanager
+def _decoded_backup(backup_path: Path, decrypt_with: tuple[Path, Path] | None,
+                    workdir: Path | None):
+    if decrypt_with is None or workdir is None:
+        raise BackupError("Для проверки зашифрованной копии укажите --decrypt <файл ключа>.")
+    tool, identity = decrypt_with
+    payload = status_of(backup_path) or {}
+    if not is_known_good(backup_path) or not payload.get("sha256"):
+        raise BackupError("Нет отметки проверки зашифрованной копии этого каталога.")
+    problems = _publication_problems(backup_path, payload)
+    if problems:
+        raise BackupError("; ".join(problems))
+    with ageio.private_stage(workdir) as local:
+        target = local / "catalog.sqlite3"
+        ageio.decrypt(tool, backup_path, target, identity)
+        if digest_of(target) != payload["plaintext_sha256"]:
+            raise BackupError("Открытый снимок каталога не совпадает с SHA-256.")
+        if payload.get("people_sha256"):
+            people = companion_of(target)
+            ageio.decrypt(tool, companion_of(backup_path), people, identity)
+            if digest_of(people) != payload["people_plaintext_sha256"]:
+                raise BackupError("Открытый снимок справочника не совпадает с SHA-256.")
+            problems = _pair_problems(target, people)
+            if problems:
+                raise BackupError("; ".join(problems))
+        yield target
+
+
 def drill(backup_path: Path, source_database: Path | None = None, *,
-          workdir: Path | None = None) -> dict:
+          workdir: Path | None = None,
+          decrypt_with: tuple[Path, Path] | None = None) -> dict:
     r"""Разворачивает копию рядом и убеждается, что из неё поднимается база.
 
     `verify` отвечает на вопрос «этот файл читается»; на вопрос «из него можно
@@ -482,6 +643,19 @@ def drill(backup_path: Path, source_database: Path | None = None, *,
     import time  # noqa: PLC0415
 
     backup_path = Path(backup_path)
+    if is_encrypted(backup_path):
+        started = time.perf_counter()
+        try:
+            with _decoded_backup(backup_path, decrypt_with, workdir) as target:
+                result = drill(target, source_database, workdir=target.parent)
+                result["notes"] = [note for note in result["notes"]
+                                   if not note.startswith("отметка SHA-256 отсутствует")]
+                result["notes"].insert(0, "Копия расшифрована, сверены отпечатки снимков.")
+        except (ageio.AgeError, BackupError, OSError, sqlite3.Error) as exc:
+            result = {"ok": False, "checked_at": datetime.now().isoformat(timespec="seconds"),
+                      "rows": 0, "schema_version": None, "problems": [str(exc)], "notes": []}
+        return {**result, "backup": str(backup_path),
+                "seconds": round(time.perf_counter() - started, 1)}
     workdir = Path(workdir or backup_path.parent)
     workdir.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(dir=workdir, prefix="restore-drill-", suffix=".sqlite3")
@@ -645,9 +819,17 @@ def _pair_problems(catalog: Path, companion: Path) -> list[str]:
     return []
 
 
-def verify(backup_path: Path, source_database: Path | None = None) -> VerifyResult:
+def verify(backup_path: Path, source_database: Path | None = None, *,
+           decrypt_with: tuple[Path, Path] | None = None, workdir: Path | None = None) -> VerifyResult:
     """`integrity_check`, `foreign_key_check` и сверка счётчиков с источником."""
     backup_path = Path(backup_path)
+    if is_encrypted(backup_path):
+        try:
+            with _decoded_backup(backup_path, decrypt_with, workdir) as target:
+                result = verify(target, source_database)
+                return replace(result, path=backup_path, notes=["Отпечатки снимков сверены после расшифровки."])
+        except (ageio.AgeError, BackupError, OSError, sqlite3.Error) as exc:
+            return VerifyResult(backup_path, False, [str(exc)], {}, {})
     conn = _open_copy(backup_path)
     try:
         ok, problems = db.integrity(conn)

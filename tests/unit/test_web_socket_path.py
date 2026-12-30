@@ -12,6 +12,7 @@ r"""Путь unix-сокета — тоже путь, по которому пр
 from __future__ import annotations
 
 import os
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -91,3 +92,36 @@ def test_a_fifo_in_place_of_the_socket_is_refused(tmp_path):
     os.mkfifo(target)
     with pytest.raises(ConfigError, match="не сокет"):
         web_app.prepare_socket_path(str(target))
+
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_systemd_socket_must_be_the_configured_listener(monkeypatch, matching):
+    endpoint = "/run/photoorg/web.sock"
+    unix_family = getattr(socket, "AF_UNIX", 1)
+    events = []
+    inherited = SimpleNamespace(
+        family=unix_family, type=socket.SOCK_STREAM,
+        getsockopt=lambda level, option: 1,
+        getsockname=lambda: endpoint if matching else "/run/photoorg/other.sock",
+        close=lambda: events.append("closed"),
+        set_inheritable=lambda value: events.append(value),
+    )
+
+    def from_descriptor(*, fileno):
+        assert fileno == 3
+        return inherited
+
+    environment = {"LISTEN_PID": "123", "LISTEN_FDS": "1", "LISTEN_FDNAMES": "web"}
+    monkeypatch.setattr(web_app, "os", SimpleNamespace(
+        name="posix", getpid=lambda: 123, environ=environment))
+    monkeypatch.setattr(web_app, "socket", SimpleNamespace(
+        socket=from_descriptor, AF_UNIX=unix_family, SOCK_STREAM=socket.SOCK_STREAM,
+        SOL_SOCKET=socket.SOL_SOCKET, SO_ACCEPTCONN=socket.SO_ACCEPTCONN))
+    if matching:
+        assert web_app._systemd_listener(endpoint) is inherited
+        assert events == [False]
+    else:
+        with pytest.raises(ConfigError, match="не слушает ожидаемый путь"):
+            web_app._systemd_listener(endpoint)
+        assert events == [False, "closed"]
+    assert environment == {}

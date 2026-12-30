@@ -14,17 +14,20 @@ r"""Диагностика окружения перед любой длител
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import backup as backup_mod
-from . import db, forecast, locking, paths, runtime
-from .config import Config, cloud_sync_roots, writable_paths
+from . import db, directory, forecast, locking, paths, runtime, workspace
+from ._paths_posix import _unescape
+from .config import Config, ConfigError, cloud_sync_roots, writable_paths
 
 OK = "ok"
 WARN = "warn"
@@ -119,18 +122,23 @@ def check_mounts(config: Config, source: str = "/proc/mounts") -> Check:
     шары проверка не может.
     """
     archive = config.archive.path
+    readable = os.access(archive, os.R_OK)
     try:
         with open(source, encoding="utf-8") as handle:
-            points = [line.split()[1:3] for line in handle if len(line.split()) >= 3]
+            points = {}
+            for line in handle:
+                fields = line.split()
+                if len(fields) >= 3:
+                    points[_unescape(fields[1])] = fields[2]
     except OSError as exc:
         return Check("Монтирование архива", WARN,
                      f"{source} недоступен ({exc}) — проверить нечем")
 
-    covering = [(point, kind) for point, kind in points
+    covering = [(point, kind) for point, kind in points.items()
                 if point != "/" and (archive == point
                                      or archive.startswith(point.rstrip("/") + "/"))]
     if not covering:
-        if not os.access(archive, os.R_OK):
+        if not readable:
             return Check("Монтирование архива", FAIL,
                          f"{archive} не читается и не покрыт ни одной точкой "
                          "монтирования, кроме корня: том не подключён. Проверьте "
@@ -141,7 +149,11 @@ def check_mounts(config: Config, source: str = "/proc/mounts") -> Check:
                      "месте пуст: проверьте `mount /mnt/fileserver`. Для локального "
                      "архива (разработка, тесты) предупреждение ожидаемо")
     point, kind = max(covering, key=lambda pair: len(pair[0]))
-    if not os.access(archive, os.R_OK):
+    if kind == "autofs":
+        return Check("Монтирование архива", FAIL,
+                     f"{point}: automount не подключил файловую систему архива",
+                     {"mount": point, "fstype": kind})
+    if not readable:
         return Check("Монтирование архива", FAIL,
                      f"{archive} смонтирован на {point} ({kind}), но не читается: "
                      "проверьте права и учётные данные CIFS",
@@ -447,21 +459,58 @@ def check_permissions(config: Config) -> Check:
     return _check_acl(config) if os.name == "nt" else _check_mode(config)
 
 
-def _check_mode(config: Config) -> Check:
+def check_people_storage(config: Config) -> Check:
+    name = "Права на справочник людей"
+    try:
+        target = workspace.of_config(config).directory
+    except ConfigError as exc:
+        return Check(name, FAIL, str(exc))
+    if os.name == "nt":
+        return _check_acl(config, target=target, name=name)
+    return _check_mode(config, target=target, name=name)
+
+
+def check_people_projection(config: Config) -> Check:
+    name = "Проекция справочника людей"
+    try:
+        target = workspace.of_config(config).directory
+        config.storage.database.stat()
+        target.stat()
+    except FileNotFoundError:
+        return Check(name, WARN, "Справочник или каталог ещё не создан. Выполните photoorg init.")
+    except (ConfigError, OSError) as exc:
+        return Check(name, FAIL, str(exc))
+
+    try:
+        with (closing(directory.connect(target, read_only=True)) as handle,
+              closing(db.connect(config.storage.database, read_only=True)) as catalog):
+            handle.execute("BEGIN")
+            catalog.execute("BEGIN")
+            pending = directory.projection_drift(handle, catalog)
+    except (directory.DirectoryError, OSError, sqlite3.Error) as exc:
+        return Check(name, FAIL, str(exc))
+    if pending:
+        return Check(name, WARN, "Архив ждёт обновления справочника. Запустите photoorg serve.",
+                     {"pending": pending})
+    return Check(name, OK, "Записи справочника отражены в каталоге")
+
+
+def _check_mode(config: Config, *, target: Path | None = None,
+                name: str = "Права на data/") -> Check:
     """POSIX: кто, кроме владельца, дотягивается до каталога с биометрией."""
-    target = config.storage.root
+    target = target or config.storage.root
     if not target.exists():
-        return Check("Права на data/", WARN, f"{target} ещё не создан — запустите init")
+        return Check(name, WARN, f"{target} ещё не создан — запустите init")
     mode = os.stat(target).st_mode & 0o777
     broad = mode & 0o077
     if not broad:
-        return Check("Права на data/", OK, f"режим {mode:04o}: только владелец",
+        return Check(name, OK, f"режим {mode:04o}: только владелец",
                      {"mode": f"{mode:04o}"})
     return Check(
-        "Права на data/", WARN,
-        f"режим {mode:04o}: каталог открыт группе или остальным. Там лежат "
+        name, WARN,
+        f"режим {mode:04o}: путь открыт группе или остальным. Там лежат "
         "эмбеддинги лиц и координаты, а на этом хосте работают чужие службы. "
-        f"Закрыть: chmod 700 {target}",
+        f"Закрыть: chmod {'700' if target.is_dir() else '600'} {target}",
         {"mode": f"{mode:04o}"},
     )
 
@@ -475,11 +524,12 @@ BROAD_SIDS = {
 }
 
 
-def _check_acl(config: Config) -> Check:
+def _check_acl(config: Config, *, target: Path | None = None,
+               name: str = "Права на data/") -> Check:
     """Windows: доступ Users/Everyone означает утечку биометрии."""
-    target = config.storage.root
+    target = target or config.storage.root
     if not target.exists():
-        return Check("Права на data/", WARN, f"{target} ещё не создан — запустите init")
+        return Check(name, WARN, f"{target} ещё не создан — запустите init")
 
     # SID, а не имена групп: имена локализованы («BUILTIN\Пользователи»), а
     # PowerShell 5.1 пишет в канал кодировкой OEM, которую Python читает как
@@ -492,18 +542,18 @@ def _check_acl(config: Config) -> Check:
         "ForEach-Object { $_.IdentityReference.Value }"
     )
     if code != 0:
-        return Check("Права на data/", WARN, f"ACL прочитать не удалось: {out}")
+        return Check(name, WARN, f"ACL прочитать не удалось: {out}")
 
     found = sorted({BROAD_SIDS[line.strip()] for line in out.splitlines()
                     if line.strip() in BROAD_SIDS})
     if found:
         return Check(
-            "Права на data/", WARN,
+            name, WARN,
             "доступ имеют группы " + ", ".join(found) + ". Снять наследование:\n"
             f"    icacls \"{target}\" /inheritance:r /grant:r \"%USERNAME%\":(OI)(CI)F",
             {"identities": found},
         )
-    return Check("Права на data/", OK, "широких групп в ACL нет")
+    return Check(name, OK, "широких групп в ACL нет")
 
 
 def check_exiftool(config: Config) -> Check:
@@ -603,18 +653,33 @@ def check_database(config: Config) -> list[Check]:
 
 
 def check_backup(config: Config) -> Check:
+    abandoned = backup_mod.abandoned(config.backup.path, config.storage.database)
+    residue = (f". Незавершённых копий старше суток: {len(abandoned)}. "
+               "Проверьте photoorg backup gc" if abandoned else "")
     latest = backup_mod.latest(config.backup.path, database=config.storage.database)
     if latest is None:
         return Check("Резервная копия", WARN,
-                     f"копий нет в {config.backup.path} — сделайте photoorg backup create")
+                     f"копий нет в {config.backup.path} — сделайте photoorg backup create"
+                     f"{residue}")
+    if backup_mod.is_encrypted(latest):
+        payload = backup_mod.status_of(latest) or {}
+        if not backup_mod.is_known_good(latest):
+            return Check("Резервная копия", FAIL, f"{latest.name}: нет подходящей отметки проверки")
+        problem = backup_mod.verified_files_problem(latest, payload)
+        if problem:
+            return Check("Резервная копия", FAIL, f"{latest.name}: {problem}")
+        return Check("Резервная копия", WARN if abandoned else OK,
+                     f"{latest.name}: SHA-256 зашифрованных файлов совпадает. "
+                     f"Для проверки восстановления нужен backup drill --decrypt{residue}",
+                     {"path": str(latest), "abandoned_count": len(abandoned), "encrypted": True})
     result = backup_mod.verify(latest)
     if not result.ok:
         return Check("Резервная копия", FAIL,
                      f"{latest.name}: {'; '.join(result.problems[:3])}")
-    return Check("Резервная копия", OK,
+    return Check("Резервная копия", WARN if abandoned else OK,
                  f"{latest.name}, {latest.stat().st_size / 1024 / 1024:.1f} МБ, "
-                 f"integrity_check пройден",
-                 {"path": str(latest)})
+                 f"integrity_check пройден{residue}",
+                 {"path": str(latest), "abandoned_count": len(abandoned)})
 
 
 def check_destructive_ready(config: Config) -> Check:
@@ -1218,6 +1283,8 @@ def run(config: Config) -> list[Check]:
         steps.append(("BitLocker", lambda: check_bitlocker(config)))
     steps += [
         ("Права", lambda: check_permissions(config)),
+        ("Права на справочник людей", lambda: check_people_storage(config)),
+        ("Проекция справочника людей", lambda: check_people_projection(config)),
         ("ExifTool", lambda: check_exiftool(config)),
         ("База данных", lambda: check_database(config)),
         ("Резервная копия", lambda: check_backup(config)),
@@ -1246,3 +1313,23 @@ def worst(checks: list[Check]) -> str:
     if any(c.status == WARN for c in checks):
         return WARN
     return OK
+
+
+def redacted_checks(checks: list[Check]) -> list[Check]:
+    """Share only fixed labels and technical values. Free-form errors can
+    contain source names, credentials or paths without a recognizable prefix.
+    """
+    safe_numbers = {"schema", "counts", "pending", "free_gb", "total_gb",
+                    "bytes", "files", "errors", "runs", "needed_gb"}
+    safe_labels = {"fstype", "mode", "python", "sqlite", "exiftool"}
+    result = []
+    for check in checks:
+        details = {}
+        for key, value in (check.details or {}).items():
+            if key in safe_numbers and isinstance(value, (int, float)):
+                details[key] = value
+            if (key in safe_labels and isinstance(value, str)
+                    and re.fullmatch(r"[a-z0-9_.+-]{1,32}", value, re.ASCII)):
+                details[key] = value
+        result.append(Check(check.name, check.status, "<скрыто>", details))
+    return result

@@ -20,13 +20,15 @@ from fastapi import APIRouter, File, Form, Request, UploadFile
 from starlette.responses import RedirectResponse
 
 from ... import directory as directory_mod
-from ... import provenance, review, search, worklist
+from ... import curated, provenance, review, search, worklist
 from ...faces import identity
 from .. import queries, titles
 from ..render import Denied, message, outward, page, prefix_of
-from .common import (ENTITY_KEY, PAGE, application, archive_of, bbox_of,
-                     gallery_query, gallery_selection_of, media_ids_of, number_of,
-                     offset_of, safe_dir, sort_of, write)
+from .common import (ENTITY_KEY, PAGE, _digits, application, archive_of, bbox_of,
+                     cursor_of, cursor_page, gallery_query, gallery_selection_of,
+                     media_ids_of, number_of, offset_of, reconcile_preview,
+                     safe_dir, sort_of, write)
+from .map import map_config
 
 router = APIRouter()
 archive = APIRouter(prefix="/a/{archive_id}")
@@ -215,7 +217,9 @@ def dashboard(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
     conn = item.read_only()
     try:
-        stats = queries.dashboard(conn)
+        conn.execute("BEGIN")
+        stats = item.summary(conn, queries.dashboard, "dates", "quality", "faces-model",
+                             "people", "assignments", "tracks", "ui-summary")
         runs = queries.recent_runs(conn)
     finally:
         conn.close()
@@ -299,8 +303,9 @@ def timeline(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
     conn = item.read_only()
     try:
-        rows = queries.years(conn)
-        undated = queries.undated(conn)
+        conn.execute("BEGIN")
+        rows = item.summary(conn, queries.years, "dates")
+        undated = item.summary(conn, queries.undated, "dates")
         stats = queries.counters(conn)
     finally:
         conn.close()
@@ -311,21 +316,33 @@ def timeline(request: Request, archive_id: str):
 @archive.get("/gallery")
 def gallery(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
-    offset = offset_of(request)
+    sort = sort_of(request)
+    by_score = sort == queries.SORT_BLUR
+    cursor, reverse = cursor_of(request, float if by_score else str)
+    offset = offset_of(request) if cursor is None else 0
     conn = item.read_only()
     try:
+        conn.execute("BEGIN")
         filters, tag_key = gallery_selection_of(request, conn)
-        filters.update(bbox=bbox_of(request), sort=sort_of(request))
-        items = queries.gallery(conn, limit=PAGE, offset=offset, **filters)
-        count = queries.gallery_count(conn, **filters)
-        selects = _gallery_selects(filters, queries.people(conn),
-                                   queries.places(conn), queries.years(conn))
+        filters.update(bbox=bbox_of(request), sort=sort)
+        rows = queries.gallery(conn, limit=PAGE + 1, offset=offset, cursor=cursor,
+                               reverse=reverse, **filters)
+        count = queries.gallery_count(conn, **filters) if cursor is None else None
+        people = queries.people(conn)
+        cameras = item.summary(conn, queries.cameras, "dates", "phash")
+        years = item.summary(conn, queries.years, "dates")
+        selects = _gallery_selects(filters, queries.places(conn), years, cameras)
     finally:
         conn.close()
     navigation = {**filters, "tag": None, "tag_key": tag_key} if tag_key else filters
+    items, previous, following = cursor_page(
+        rows, limit=PAGE, offset=offset, cursor=cursor, reverse=reverse,
+        value="score" if by_score else "taken_at")
     return page(request, "gallery.html", title="Галерея", items=items,
                 filters=filters, selects=selects, count=count, offset=offset,
-                limit=PAGE, query=gallery_query(navigation), tag_key=tag_key,
+                people=people, selected_people=filters["person_ids"] or (filters["person_id"],),
+                previous=previous, following=following, picker_tiles=map_config(request).tiles,
+                query=gallery_query(navigation), tag_key=tag_key,
                 without_bbox=_without_filter(navigation, "bbox"),
                 without_tag=_without_filter(navigation, "tag_key" if tag_key else "tag"))
 
@@ -342,8 +359,8 @@ def tags(request: Request, archive_id: str):
     return page(request, "tags.html", title="Теги", items=items)
 
 
-def _gallery_selects(filters: dict, people: list[dict], places: list[dict],
-                     years: list[dict]) -> list[tuple]:
+def _gallery_selects(filters: dict, places: list[dict], years: list[dict],
+                     cameras: list[str]) -> list[tuple]:
     """Выпадающие списки галереи: имя поля, выбранное значение, варианты.
 
     Собираются здесь, а не в шаблоне: список вариантов — это данные, и
@@ -352,10 +369,11 @@ def _gallery_selects(filters: dict, people: list[dict], places: list[dict],
     """
     return [
         ("year", filters["year"],
-         [("", "любой год")] + [(row["year"], row["year"]) for row in years
-                                if row["year"]]),
-        ("person", filters["person_id"],
-         [("", "любой человек")] + [(row["id"], row["name"]) for row in people]),
+         [("", "любой год"), ("undated", "без даты")]
+         + [(row["year"], row["year"]) for row in years if row["year"]]),
+        ("month", filters["month"],
+         [("", "любой месяц")] + [(f"{month:02d}", f"{month:02d}") for month in range(1, 13)]),
+        ("camera", filters["camera"], [("", "любая камера")] + [(name, name) for name in cameras]),
         ("place", filters["place_id"],
          [("", "любое место")] + [(row["id"], row["name"]) for row in places]),
         ("gps", filters["gps"], list(titles.GALLERY_GPS)),
@@ -373,20 +391,19 @@ def _without_filter(filters: dict, removed: str) -> str:
 @archive.get("/blur")
 def blur(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
-    offset = offset_of(request)
+    cursor, reverse = cursor_of(request, float)
+    offset = offset_of(request) if cursor is None else 0
     conn = item.read_only()
     try:
-        items = queries.blur_queue(conn, limit=PAGE, offset=offset)
-        # Точечный счёт вместо `queries.dashboard`: та считает три десятка
-        # величин по всем производным таблицам, из которых странице нужна одна
-        # (FINDINGS, 2026-09-19).
-        total = conn.execute(
-            "SELECT COUNT(*) AS total FROM quality_results").fetchone()["total"]
+        rows = queries.blur_queue(conn, limit=PAGE + 1, offset=offset, cursor=cursor, reverse=reverse)
+        total = queries.blur_count(conn) if cursor is None else None
         series = queries.series_list(conn, limit=40)
     finally:
         conn.close()
-    return page(request, "blur.html", title="Резкость", items=items,
-                series=series, offset=offset, limit=PAGE, total=total)
+    items, previous, following = cursor_page(
+        rows, limit=PAGE, offset=offset, cursor=cursor, reverse=reverse, value="score")
+    return page(request, "blur.html", title="Резкость", items=items, series=series,
+                previous=previous, following=following, total=total)
 
 
 @archive.get("/places")
@@ -394,11 +411,13 @@ def places(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
     conn = item.read_only()
     try:
+        conn.execute("BEGIN")
         rows = queries.places(conn)
-        years = queries.without_gps_by_year(conn)
+        years = item.summary(conn, queries.without_gps_by_year, "dates", "ui-geo")
     finally:
         conn.close()
-    return page(request, "places.html", title="Места", places=rows, years=years)
+    return page(request, "places.html", title="Места", places=rows, years=years,
+                picker_tiles=map_config(request).tiles)
 
 
 @archive.get("/place/{place_id}")
@@ -415,7 +434,8 @@ def place(request: Request, archive_id: str, place_id: int):
         items = queries.media_of_place(conn, place_id)
     finally:
         conn.close()
-    return page(request, "place.html", title=row["name"], place=row, items=items)
+    return page(request, "place.html", title=row["name"], place=row, items=items,
+                picker_tiles=map_config(request).tiles)
 
 
 @archive.get("/geo/candidates")
@@ -482,7 +502,7 @@ def geo_group(request: Request, archive_id: str):
                 group_key=key, folder=folder, day=day, camera=camera,
                 frames=frames, counts=counts, decision=decision, sources=sources,
                 current_status=status, total=total, offset=offset, limit=limit,
-                methods=titles.CANDIDATE_METHODS, tiles=item.config.map.tiles)
+                methods=titles.CANDIDATE_METHODS, tiles=map_config(request).tiles)
 
 
 @archive.get("/geo/manual")
@@ -695,7 +715,7 @@ def compare_page(request: Request, archive_id: str):
 
 @archive.post("/compare")
 def compare_submit(request: Request, archive_id: str, csrf: str = Form(""),
-                   media: list[str] = Form(default=[])):
+                   media: list[str] = Form(default=[]), group: str = Form("")):
     """Отметки со страницы группы копий → адрес сравнения. Ничего не меняет.
 
     Отдельный POST здесь нужен ради того, чего в адресе быть не должно. Кнопка
@@ -716,7 +736,10 @@ def compare_submit(request: Request, archive_id: str, csrf: str = Form(""),
     from ... import compare as compare_mod  # noqa: PLC0415
 
     chosen = media_ids_of(media, limit=compare_mod.MAX_FRAMES)
-    query = "&".join(f"media={value}" for value in chosen)
+    parameters = [f"media={value}" for value in chosen]
+    if _digits(group) and len(group) <= 9:
+        parameters.append(f"group={group}")
+    query = "&".join(parameters)
     target = f"/a/{archive_id}/compare" + (f"?{query}" if query else "")
     return RedirectResponse(outward(request, target), status_code=303)
 
@@ -730,7 +753,7 @@ def calendar_page(request: Request, archive_id: str):
     которое выглядит как измерение.
     """
     item = archive_of(request, archive_id)
-    from ... import completeness  # noqa: PLC0415
+    from ... import completeness, reconcile  # noqa: PLC0415
 
     camera = (request.query_params.get("camera") or "").strip() or None
     person_id = number_of(request, "person")
@@ -741,11 +764,15 @@ def calendar_page(request: Request, archive_id: str):
         found = completeness.matrix(conn, camera=camera, person_id=person_id,
                                     place_id=place_id)
         holes = completeness.gaps(conn, found)
+        sessions = {}
+        for row in reconcile.sessions(conn):
+            sessions.setdefault(row["month"], []).append(row)
         data = {
             "cameras": completeness.cameras(conn),
             "people": queries.people(conn),
             "places": queries.places(conn),
             "notes": completeness.notes(conn),
+            "sessions": sessions,
         }
     finally:
         conn.close()
@@ -755,6 +782,32 @@ def calendar_page(request: Request, archive_id: str):
                 low_share=completeness.LOW_SHARE,
                 min_neighbours=completeness.MIN_NEIGHBOURS,
                 neighbourhood=completeness.NEIGHBOURHOOD, **data)
+
+
+@archive.get("/reconcile")
+def reconcile_page(request: Request, archive_id: str):
+    item = archive_of(request, archive_id)
+    if item.scratch:
+        raise Denied(400, "Откройте сверку из основного архива")
+    app = application(request)
+    archives = [archive for archive in app.ordered if archive.scratch and archive.exists]
+    source = request.query_params.get("source", "")
+    month = request.query_params.get("month", "")
+    queues = {"new": "Кандидаты на добавление", "undated": "Без даты",
+              "unverifiable": "Без полной суммы", "exact": "Точные копии"}
+    category = request.query_params.get("queue", "new")
+    category = category if category in queues else "new"
+    offset = offset_of(request)
+    data = {}
+    if source and month:
+        found, coverage, _, snapshot = reconcile_preview(request, item, source, month)
+        rows = getattr(found, category)
+        data = {"found": found, "coverage": coverage, "items": rows[offset:offset + PAGE],
+                "queue_total": len(rows), "counts": {key: len(getattr(found, key)) for key in queues},
+                "signature": app.session.sign_preview(snapshot)}
+    return page(request, "reconcile.html", title="Сверка внешней папки", archives=archives,
+                source=source, month=month, queues=queues, queue=category,
+                offset=offset, limit=PAGE, **data)
 
 
 @archive.get("/health")
@@ -814,6 +867,30 @@ def story_page(request: Request, archive_id: str, story_id: int):
                 items=rows, titles=stories.SCOPE_TITLES)
 
 
+@archive.get("/story/{story_id}/pick/{position}")
+def story_pick(request: Request, archive_id: str, story_id: int, position: int):
+    from ... import stories  # noqa: PLC0415
+
+    item = archive_of(request, archive_id)
+    offset = offset_of(request)
+    conn = item.read_only()
+    try:
+        conn.execute("BEGIN")
+        found = stories.manifest(conn, story_id)
+        if found is None:
+            raise Denied(404, "Подборки нет")
+        current = next((frame for frame in stories.items(conn, story_id)
+                        if frame["position"] == position), None)
+        if current is None:
+            raise Denied(404, "Этой позиции нет в подборке")
+        rows = stories.replacements(conn, found, position, offset=offset, limit=PAGE + 1)
+    finally:
+        conn.close()
+    return page(request, "story-pick.html", title=f"Заменить кадр №{position}",
+                story=found, current=current, items=rows[:PAGE],
+                offset=offset, limit=PAGE, has_next=len(rows) > PAGE)
+
+
 # Выпуск подборки живёт в `actions.py`: он создаёт файлы с личными кадрами в
 # `[storage].exports`, то есть меняет состояние — а по GET состояние не меняется
 # (FINDINGS, 2026-08-12). Прежняя ссылка выпускала копию при каждом переходе,
@@ -837,14 +914,17 @@ def errors(request: Request, archive_id: str):
 @archive.get("/history")
 def history(request: Request, archive_id: str):
     item = archive_of(request, archive_id)
-    offset = offset_of(request)
+    cursor, reverse = cursor_of(request)
+    offset = offset_of(request) if cursor is None else 0
     conn = item.read_only()
     try:
-        rows = queries.history(conn, limit=PAGE, offset=offset)
+        rows = queries.history(conn, limit=PAGE + 1, offset=offset, cursor=cursor, reverse=reverse)
     finally:
         conn.close()
-    return page(request, "history.html", title="История", items=rows,
-                offset=offset, limit=PAGE, titles=titles.ACTIONS)
+    items, previous, following = cursor_page(
+        rows, limit=PAGE, offset=offset, cursor=cursor, reverse=reverse)
+    return page(request, "history.html", title="История", items=items,
+                previous=previous, following=following, titles=titles.ACTIONS)
 
 
 @archive.get("/year/{year}")
@@ -926,6 +1006,7 @@ def event(request: Request, archive_id: str):
                            text="В этой папке нет проиндексированных файлов",
                            back=f"{prefix_of(request)}/events")
         known = queries.event_of(conn, key)
+        curated_owner = curated.event_of_folder(conn, rel_dir)
         name = known["name"] if known else (rel_dir.rsplit("\\", 1)[-1] or "корень")
         overrides = [dict(row) for row in conn.execute(
             "SELECT id, kind, seconds, value, created_at FROM date_overrides "
@@ -937,14 +1018,14 @@ def event(request: Request, archive_id: str):
         conn.close()
     return page(request, "event.html", title=name, rel_dir=rel_dir, name=name,
                 stats=stats, items=items, overrides=overrides, sort=sort,
+                curated_owner=curated_owner, photo_context="event:" + search.entity_key(key),
+                picker_tiles=map_config(request).tiles,
                 sort_choices=titles.GALLERY_SORT)
 
 
 @archive.get("/curated")
 def curated_list(request: Request, archive_id: str):
     """Курируемые события: граница поверх папок, проведённая человеком."""
-    from ... import curated  # noqa: PLC0415
-
     item = archive_of(request, archive_id)
     conn = item.read_only()
     try:
@@ -956,8 +1037,6 @@ def curated_list(request: Request, archive_id: str):
 
 @archive.get("/curated/{event_id}")
 def curated_event(request: Request, archive_id: str, event_id: int):
-    from ... import curated  # noqa: PLC0415
-
     item = archive_of(request, archive_id)
     conn = item.read_only()
     try:
@@ -1015,7 +1094,7 @@ def trip(request: Request, archive_id: str):
                 # Линия считается по тому, что осталось после геозон: `has_route`
                 # по исходному набору обещал карту, а показывал пустое место.
                 has_route=any(len(segment) >= 2 for segment in segments),
-                tiles=item.config.map.tiles)
+                tiles=map_config(request).tiles)
 
 
 @archive.get("/media/{media_id}")
@@ -1028,15 +1107,26 @@ def media(request: Request, archive_id: str, media_id: int):
             return message(request, title="Файл", status=404,
                            heading="Файл не найден",
                            text=f"Записи {media_id} в индексе нет")
+        faces = queries.faces_of_media(conn, media_id)
+        people = queries.people(conn)
+        for face in faces:
+            face["candidates"] = queries.rank_candidates(
+                [person for person in people if person["id"] not in face["rejected_ids"]],
+                year=queries.year_of(row["effective_at"]), age=face["age"])
+        photo_context, neighbour_scope = _photo_scope(request.query_params.get("from", ""), row)
+        previous, following = queries.neighbours(conn, row, **neighbour_scope)
         data = {
             "item": row,
+            "photo_context": photo_context,
+            "photo_previous": previous,
+            "photo_following": following,
+            "curated_owner": curated.event_of_folder(conn, search.directory_of(row["rel_path"])),
             "tags": queries.tags_of(conn, media_id),
             "duplicates": queries.duplicates_of(conn, media_id),
             "overrides": queries.overrides_of(conn, media_id, row["rel_path_key"]),
             "series": queries.series_of(conn, media_id),
             "quality": queries.quality_of(conn, media_id),
-            "faces": queries.faces_of_media(conn, media_id),
-            "people": queries.people(conn),
+            "faces": faces,
             "location": queries.location_of(conn, media_id),
         }
         # Зона правит выгрузки, а не карточку: собственный архив человек видит
@@ -1051,9 +1141,26 @@ def media(request: Request, archive_id: str, media_id: int):
         conn.close()
     return page(request, "media.html", title=row["rel_path"].rsplit("\\", 1)[-1],
                 geo_sources=titles.GEO_SOURCES, trace=trace,
+                picker_tiles=map_config(request).tiles,
                 trace_kinds=provenance.KIND_TITLES,
                 trace_counts=provenance.counts(trace),
                 place_title=_place_title(data["location"]), **data)
+
+
+def _photo_scope(raw: str, frame: dict) -> tuple[str, dict]:
+    kind, _, key = raw.partition(":")
+    if kind == "day" and _DAY.fullmatch(key):
+        return raw, {"day": key}
+    if kind in ("person", "place") and _digits(key) and 1 <= len(key) <= 9:
+        return raw, {f"{kind}_id": int(key)}
+    if kind == "event" and ENTITY_KEY.fullmatch(key):
+        parent = review.folder_key(search.directory_of(frame["rel_path"]))
+        parts = parent.rstrip("\\").split("\\") if parent else []
+        for index in range(len(parts), 0, -1):
+            folder = "\\".join(parts[:index]) + "\\"
+            if search.entity_key(folder) == key:
+                return raw, {"folder": folder}
+    return "", {}
 
 
 def _place_title(location: dict | None) -> str | None:
@@ -1096,7 +1203,7 @@ def person(request: Request, archive_id: str, person_id: int):
             return message(request, title="Человек", status=404,
                            heading="Человека нет в этом архиве",
                            text=f"Записи {person_id} в проекции справочника нет",
-                           back="/people")
+                           back=outward(request, "/people"))
         prototypes = queries.prototypes_of(conn, person_id)
         data = {
             "person": row,
@@ -1160,7 +1267,7 @@ def face_clusters(request: Request, archive_id: str):
 @archive.get("/faces/cluster/{cluster_id}")
 def face_cluster(request: Request, archive_id: str, cluster_id: int):
     item = archive_of(request, archive_id)
-    from ...faces import validation  # noqa: PLC0415
+    from ...faces import cluster as cluster_mod, validation  # noqa: PLC0415
 
     offset = offset_of(request)
     conn = item.read_only()
@@ -1175,11 +1282,12 @@ def face_cluster(request: Request, archive_id: str, cluster_id: int):
         faces = queries.cluster_faces(conn, cluster_id, limit=PAGE, offset=offset)
         people_rows = queries.people(conn)
         frozen = validation.manifest_hash(conn)
+        bridges = cluster_mod.bridge_preview(conn, cluster_id) if offset == 0 else None
     finally:
         conn.close()
     return page(request, "cluster.html", title=f"Кластер {row['label']}",
                 cluster=row, faces=faces, people=people_rows, offset=offset,
-                limit=PAGE, manifest=frozen)
+                limit=PAGE, manifest=frozen, bridges=bridges)
 
 
 @archive.get("/faces/lab")
@@ -1203,12 +1311,13 @@ def faces_lab(request: Request, archive_id: str):
 
     conn = item.read_only()
     try:
+        samples = lab.score_samples(conn, decade=decade, quality_bin=quality_bin)
         found = lab.measure(conn, similarity_high=high, margin_min=margin,
                             person_id=person_id, decade=decade,
-                            quality_bin=quality_bin)
+                            quality_bin=quality_bin, samples=samples)
         rows = [] if found.get("refused") else lab.sweep(
             conn, margin_min=margin, person_id=person_id, decade=decade,
-            quality_bin=quality_bin)
+            quality_bin=quality_bin, samples=samples)
         people_rows = queries.people(conn)
         decade_options = lab.decades(conn)
         past = lab.history(conn)
@@ -1241,16 +1350,21 @@ def face_similar(request: Request, archive_id: str, face_id: int):
     item = archive_of(request, archive_id)
     from ...faces import probe as probe_mod  # noqa: PLC0415 — faces тянет NumPy
 
-    conn = item.read_only()
+    slot = application(request).face_search_slot
+    if not slot.acquire(blocking=False):
+        raise Denied(503, "Поиск лиц занят. Повторите запрос позже.")
     try:
+        conn = item.read_only()
         try:
             matches = probe_mod.similar_to(item.config, conn, face_id)
         except review.ReviewError as exc:
             return message(request, title="Похожие лица", status=404,
                            heading="Сравнивать нечем", text=str(exc),
                            back=f"{prefix_of(request)}/faces/clusters")
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        slot.release()
     return page(request, "probe.html", title="Похожие лица", matches=matches,
                 origin=face_id, result=None)
 
@@ -1282,8 +1396,10 @@ def face_probe(request: Request, archive_id: str, csrf: str = Form(""),
     from ...faces import probe as probe_mod  # noqa: PLC0415
 
     data = photo.file.read(probe_mod.MAX_UPLOAD + 1)
-    conn = item.read_only()
+    if not app.face_search_slot.acquire(blocking=False):
+        raise Denied(503, "Поиск лиц занят. Повторите запрос позже.")
     try:
+        conn = item.read_only()
         try:
             result = probe_mod.from_image(item.config, conn, data,
                                           pipeline=app.pipeline(item))
@@ -1295,8 +1411,10 @@ def face_probe(request: Request, archive_id: str, csrf: str = Form(""),
             return page(request, "probe.html", title="Поиск по образцу",
                         matches=[], origin=None, result=None, status=400,
                         problem=str(exc))
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        app.face_search_slot.release()
     # В журнал идёт только факт поиска: ни имени файла, ни сходств.
     write(item, lambda handle: probe_mod.note_search(
         handle, kind="upload", found=len(result.matches)))
@@ -1362,14 +1480,21 @@ def faces_queue(request: Request, archive_id: str):
     value = request.query_params.get("bin")
     quality_bin = value if value in (
         identity.BIN_LOW, identity.BIN_MID, identity.BIN_HIGH) else None
+    cursor, reverse = cursor_of(request, float)
+    offset = offset_of(request) if cursor is None else 0
+    queue_limit = 120
     conn = item.read_only()
     try:
-        items = queries.unresolved_faces(conn, quality_bin=quality_bin)
+        rows = queries.unresolved_faces(conn, quality_bin=quality_bin, limit=queue_limit + 1,
+                                        offset=offset, cursor=cursor, reverse=reverse)
         people_rows = queries.people(conn)
         state = queries.recognition_state(conn)
         deferred = conn.execute("SELECT COUNT(*) FROM face_deferrals").fetchone()[0]
     finally:
         conn.close()
+    items, previous, following = cursor_page(rows, limit=queue_limit, offset=offset,
+                                             cursor=cursor, reverse=reverse,
+                                             value="quality", row_id="face_id")
     # Список кандидатов свой у каждого лица: отсев — по году рождения, порядок —
     # по оценке возраста. В шаблоне это было бы циклом с сортировкой внутри
     # цикла, то есть местом, где правило легко разойдётся с описанием.
@@ -1379,6 +1504,7 @@ def faces_queue(request: Request, archive_id: str):
             year=queries.year_of(face.get("taken_at")),
             age=face.get("age"))
     return page(request, "faces-queue.html", title="Очередь лиц", items=items,
+                previous=previous, following=following,
                 people=people_rows, quality_bin=quality_bin, state=state, deferred=deferred)
 
 

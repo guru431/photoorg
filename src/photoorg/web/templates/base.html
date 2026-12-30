@@ -53,6 +53,11 @@
            value="{{ search_value }}">
     <button type="submit">Найти</button>
   </form>
+  <form method="post" action="{{ root }}/logout">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Выйти</button>
+    <button type="submit" formaction="{{ root }}/logout-all">Выйти на всех устройствах</button>
+  </form>
 </header>
 
 <div class="app-layout">
@@ -140,6 +145,7 @@
   </aside>
 
   <main id="main-content" tabindex="-1">
+    {% if status_message %}<p class="notice" role="status">{{ status_message }}</p>{% endif %}
     <h1 class="sr-only">{{ title }}</h1>
     {% block main %}{% endblock %}
   </main>

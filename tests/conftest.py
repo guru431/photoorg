@@ -9,6 +9,8 @@ from __future__ import annotations
 import http.client
 import os
 import shutil
+import subprocess
+import sys
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -20,6 +22,14 @@ from photoorg import config as config_mod
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def run_crash_child(script: str, *args: str) -> None:
+    """Запускает сценарий с os._exit(79) на явно переданной тестовой фикстуре."""
+    completed = subprocess.run([sys.executable, "-c", script, *args],
+                               capture_output=True, timeout=22, check=False)
+    assert completed.returncode == 79, (
+        completed.stdout + completed.stderr).decode("utf-8", "replace")
 
 
 def pytest_collection_modifyitems(config, items):

@@ -124,7 +124,7 @@ def mount_of(path: str | os.PathLike[str],
                 point = _unescape(parts[4])
                 if text != point and not text.startswith(point.rstrip("/") + "/"):
                     continue
-                if best is None or len(point) > len(best["point"]):
+                if best is None or len(point) >= len(best["point"]):
                     best = {"point": point, "filesystem": rest[0],
                             "device": _unescape(rest[1])}
     except OSError:
@@ -148,8 +148,7 @@ def mounts(source: str = MOUNTINFO) -> dict[str, str]:
                 kind = tail.split(" ")
                 if not separator or len(parts) < 5 or not kind:
                     continue
-                point = (parts[4].replace("\\040", " ").replace("\\011", "\t")
-                         .replace("\\012", "\n").replace("\\134", "\\"))
+                point = _unescape(parts[4])
                 found[point] = kind[0].strip()
     except OSError:
         pass
@@ -297,6 +296,8 @@ def same_source(stored: dict, current: dict) -> bool:
     Незнание ответом не считается: без обоих признаков источник признаётся тем
     же — иначе машина без `/proc` отказывала бы на каждом прогоне.
     """
+    if current.get("filesystem") == "autofs":
+        return False
     one, two = stored.get("label"), current.get("label")
     if one is not None and two is not None:
         return one == two

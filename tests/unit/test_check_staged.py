@@ -250,12 +250,14 @@ def test_demo_screenshot_requires_exact_staged_bytes_and_path(monkeypatch, tmp_p
     assert any("other.png" in problem and "запрещён" in problem for problem in problems)
 
 
-def test_binary_content_is_skipped_without_a_whitelist(repo: Path):
-    """Отказ декодирования — единственный признак двоичного файла, который нужен."""
+def test_unknown_binary_and_utf16_are_refused(repo: Path):
     (repo / "blob.bin").write_bytes(b"\x00\xff\xfe\x80binary")
-    _git(repo, "add", "blob.bin")
+    (repo / "report.txt").write_bytes("personal export".encode("utf-16-le"))
+    _git(repo, "add", "blob.bin", "report.txt")
 
-    assert check_staged.check(repo) == []
+    assert {problem.split(":", 1)[0] for problem in check_staged.check(repo)} == {
+        "blob.bin", "report.txt",
+    }
 
 
 def test_a_large_track_is_still_checked(repo: Path):
@@ -319,4 +321,4 @@ def test_a_path_missing_from_the_index_reads_as_empty(repo: Path):
     _git(repo, "add", "small.txt")
 
     assert check_staged.staged_content("small.txt") == "строка".encode()
-    assert check_staged.staged_content("нет-такого.txt") == b""
+    assert check_staged.staged_content("нет-такого.txt") is None
