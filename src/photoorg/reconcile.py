@@ -44,11 +44,11 @@ UNVERIFIABLE = "unverifiable"
 # периода такой кадр сравнивается как все, с периодом уходит в `undated`.
 EXTERNAL = """
 SELECT f.id, f.rel_path, f.size, f.content_hash, f.content_hash_algo,
-       ed.effective_at AS taken_at, mm.camera_model, md.cache_key
+       ed.effective_at AS taken_at, mm.camera_model{preview_column}
 FROM media_files f
 LEFT JOIN media_effective_dates ed ON ed.media_id = f.id
 LEFT JOIN media_metadata mm ON mm.media_id = f.id
-LEFT JOIN media_derivatives md ON md.media_id = f.id
+{preview_join}
 WHERE f.state = 'indexed'
 ORDER BY ed.effective_at IS NULL, ed.effective_at, f.id
 """
@@ -208,7 +208,7 @@ def _within(taken_at, first_day, last_day) -> bool | None:
 
 def compare(external_conn, known: set[str], *, first_day: str | None = None,
             last_day: str | None = None, camera: str | None = None,
-            source: str = "") -> Reconciliation:
+            source: str = "", thumbnails: bool = False) -> Reconciliation:
     """Раскладывает кадры внешней папки по очередям. Ничего не пишет.
 
     `known` — суммы, уже имеющиеся в архиве. Множество передаётся снаружи,
@@ -218,14 +218,19 @@ def compare(external_conn, known: set[str], *, first_day: str | None = None,
     check_range(first_day, last_day)
     found = Reconciliation(source=source, first_day=first_day,
                            last_day=last_day, camera=camera)
-    for row in external_conn.execute(EXTERNAL):
+    query = EXTERNAL.format(
+        preview_column=", md.cache_key" if thumbnails else "",
+        preview_join="LEFT JOIN media_derivatives md ON md.media_id = f.id" if thumbnails else "",
+    )
+    for row in external_conn.execute(query):
         if camera and (row["camera_model"] or "") != camera:
             found.outside += 1
             continue
         item = {"id": row["id"], "rel_path": row["rel_path"],
                 "size": row["size"], "taken_at": row["taken_at"],
-                "camera": row["camera_model"], "sha256": row["content_hash"],
-                "cache_key": row["cache_key"]}
+                "camera": row["camera_model"], "sha256": row["content_hash"]}
+        if thumbnails:
+            item["cache_key"] = row["cache_key"]
         inside = _within(row["taken_at"], first_day, last_day)
         if inside is None:
             found.undated.append(item)

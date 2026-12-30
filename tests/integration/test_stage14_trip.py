@@ -233,7 +233,7 @@ def test_the_page_draws_the_range_and_says_what_it_dropped(journey):
         text = payload.decode("utf-8")
         assert "Переславль" in text
         assert "предположениями" in text, "пропущенные точки обязаны быть названы"
-        assert "ничего не сохраняет" in text
+        assert journey["conn"].execute("SELECT COUNT(*) FROM curated_events").fetchone()[0] == 0
 
         status, _, _ = client.get("/trip?from=2020&to=2021")
         assert status == 400

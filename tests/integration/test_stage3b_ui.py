@@ -910,7 +910,7 @@ def test_serves_over_unix_socket(tmp_path, indexed):
     token = "qPS4fUuxmyWuBgp711F2RQKqfYiEl_DQoXs98K_ltkg"
     server = web.create(indexed, socket_path=socket_path,
                         root_path="/photos", allowed_hosts=("192.0.2.10",),
-                        token=token, public_url="http://192.0.2.10/photos/")
+                        token=token, public_url="https://192.0.2.10/photos/")
     thread = threading.Thread(target=web.run, args=(server,), daemon=True)
     thread.start()
 
@@ -930,7 +930,7 @@ def test_serves_over_unix_socket(tmp_path, indexed):
             headers["Cookie"] = cookie
         if body is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
-            headers["Origin"] = f"http://{host}"
+            headers["Origin"] = f"https://{host}"
         try:
             connection.request("POST" if body is not None else "GET", path,
                                body=body, headers=headers)
@@ -941,7 +941,7 @@ def test_serves_over_unix_socket(tmp_path, indexed):
 
     try:
         assert os.path.exists(socket_path)
-        assert web.address_of(server) == "http://192.0.2.10/photos/"
+        assert web.address_of(server) == "https://192.0.2.10/photos/"
 
         # Здесь постоянный токен (`[web].token`), и из адресной строки он не
         # принимается вовсе: за прокси полный query проходит через access log
@@ -957,6 +957,7 @@ def test_serves_over_unix_socket(tmp_path, indexed):
         # `Location` обязано его вернуть: иначе первый же переход после входа
         # уводит браузер из `/photos/` в корень чужого сайта.
         assert headers["Location"].startswith("/photos/")
+        assert "; Secure" in headers["Set-Cookie"]
         session = headers["Set-Cookie"].split(";", 1)[0]
 
         status, headers, _ = ask("/", "192.0.2.10", session)

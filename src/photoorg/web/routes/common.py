@@ -106,7 +106,7 @@ def reconcile_preview(request: Request, item: Archive, source: str, month: str):
         conn.execute("BEGIN")
         found = reconcile.compare(
             conn, known, source=str(external.config.archive.path), first_day=period + "-01",
-            last_day=f"{period}-{monthrange(year, number)[1]:02d}")
+            last_day=f"{period}-{monthrange(year, number)[1]:02d}", thumbnails=True)
         stamp, _ = reconcile.fingerprint(conn)
     result = {key: [(row["id"], row["sha256"]) for row in getattr(found, key)]
               for key in ("exact", "new", "unverifiable", "undated")}

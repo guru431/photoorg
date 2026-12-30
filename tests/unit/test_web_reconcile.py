@@ -29,6 +29,14 @@ def test_reconcile_reads_scratch_and_records_decision_in_main_only(config, tmp_p
                 ("a" * 64 if settings is config else "b" * 64,))
             conn.execute("INSERT INTO media_metadata (media_id, datetime_original, updated_at) "
                          "VALUES (1, '2024-07-01T10:00:00', 'fixed')")
+            if settings is scratch:
+                conn.execute("INSERT INTO analysis_runs "
+                             "(id, stage, app_version, started_at, status) "
+                             "VALUES (1, 'thumbs', 'test', 'fixed', 'completed')")
+                conn.execute("INSERT INTO media_derivatives "
+                             "(media_id, analysis_run_id, pipeline_version, cache_key, "
+                             "preview_state, updated_at) "
+                             "VALUES (1, 1, 'test', 'thumb.jpg', 'done', 'fixed')")
             conn.commit()
     archives = {
         "main": Archive("main", "Main", config),
@@ -47,6 +55,7 @@ def test_reconcile_reads_scratch_and_records_decision_in_main_only(config, tmp_p
             route = "/a/main/reconcile"
             report = await client.get(route, params={"source": "scratch", "month": "2024-07"})
             assert report.status_code == 200 and "/a/scratch/media/1" in report.text
+            assert 'src="/a/scratch/thumb/1"' in report.text
             signature = re.search(r'name="signature" value="([a-f0-9]+)"', report.text).group(1)
             result = await client.post(
                 route, data={"csrf": session.csrf, "source": "scratch", "month": "2024-07",

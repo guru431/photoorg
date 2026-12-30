@@ -1516,4 +1516,4 @@ def test_date_from_file_returns_to_the_card_behind_the_proxy(proxied, conn):
               for name in ("snapshot", "signature")}
     status, headers, _ = proxied.post("/dates/from-mtime", {**button, **fields})
     assert status == 303
-    assert headers["Location"] == f"/photos/a/main/media/{media_id}"
+    assert headers["Location"] == f"/photos/a/main/media/{media_id}?ok=date-mtime"
